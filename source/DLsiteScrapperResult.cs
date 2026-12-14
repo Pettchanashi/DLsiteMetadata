@@ -36,6 +36,9 @@ public class DLsiteScrapperResult
     [CanBeNull] public List<string> ProductImages { get; set; }
     [CanBeNull] public string Title { get; set; }
     [CanBeNull] public List<string> VoiceActors { get; set; }
+
+    /// <summary>The work is hidden outside Japan and was fetched through the Japan relay (its images may be too).</summary>
+    public bool ViaJapanRelay { get; set; }
 }
 
 public class DLsiteSearchResult

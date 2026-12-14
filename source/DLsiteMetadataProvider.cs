@@ -1,9 +1,11 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net.Http;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using DLsiteMetadata.Exceptions;
+using DLsiteMetadata.Relay;
 using Playnite.SDK;
 using Playnite.SDK.Models;
 using Playnite.SDK.Plugins;
@@ -13,7 +15,9 @@ namespace DLsiteMetadata;
 public class DLsiteMetadataProvider(
     IPlayniteAPI playniteApi,
     MetadataRequestOptions options,
-    DLsiteMetadataSettings settings)
+    DLsiteMetadataSettings settings,
+    JapanRelay japanRelay = null,
+    string relayImageDirectory = null)
     : OnDemandMetadataProvider
 {
     private const string WorkIdPattern = @"(?:RJ|RE|BJ|VJ)(?:\d{6}|\d{8})";
@@ -22,6 +26,11 @@ public class DLsiteMetadataProvider(
     private List<MetadataField> _availableFields;
 
     private DLsiteScrapperResult _gameData;
+
+    /// <summary>Set when the work came through the Japan relay: its images are fetched the same way.</summary>
+    private RelayImages _relayImages;
+
+    private JapanRelay Relay => settings.UseJapanRelay ? japanRelay : null;
     private bool IsBackgroundDownload => options.IsBackgroundDownload;
     public override List<MetadataField> AvailableFields => _availableFields ??= GetAvailableFields();
 
@@ -160,7 +169,7 @@ public class DLsiteMetadataProvider(
     {
         if (!AvailableFields.Contains(MetadataField.Icon)) return base.GetIcon(args);
 
-        return new MetadataFile(_gameData.Icon);
+        return _relayImages?.File(_gameData.Icon) ?? new MetadataFile(_gameData.Icon);
     }
 
     public override IEnumerable<MetadataProperty> GetDevelopers(GetMetadataFieldArgs args)
@@ -255,7 +264,7 @@ public class DLsiteMetadataProvider(
     {
         if (!AvailableFields.Contains(MetadataField.CoverImage)) return base.GetCoverImage(args);
 
-        return new MetadataFile(_gameData.MainImage);
+        return _relayImages?.File(_gameData.MainImage) ?? new MetadataFile(_gameData.MainImage);
     }
 
     public override MetadataFile GetBackgroundImage(GetMetadataFieldArgs args)
@@ -265,14 +274,20 @@ public class DLsiteMetadataProvider(
         if (IsBackgroundDownload)
         {
             var image = _gameData.ProductImages?.FirstOrDefault();
-            return image is null ? base.GetBackgroundImage(args) : new MetadataFile(image);
+            if (image is null) return base.GetBackgroundImage(args);
+            return _relayImages?.File(image) ?? new MetadataFile(image);
         }
 
         var imageFileOption = playniteApi.Dialogs.ChooseImageFile(
-            _gameData.ProductImages?.Select(image => new ImageFileOption(image)).ToList(),
+            _gameData.ProductImages?
+                .Select(image => new ImageFileOption(_relayImages?.LocalPathOrUrl(image) ?? image))
+                .ToList(),
             "Select Background Image");
 
-        return imageFileOption is null ? base.GetBackgroundImage(args) : new MetadataFile(imageFileOption.Path);
+        if (imageFileOption is null) return base.GetBackgroundImage(args);
+        return _relayImages != null
+            ? RelayImages.FromPicked(imageFileOption.Path)
+            : new MetadataFile(imageFileOption.Path);
     }
 
     private void GetMetadata()
@@ -286,7 +301,7 @@ public class DLsiteMetadataProvider(
 
         var isGameNameIdOrUrl = IsValidId(gameName) || IsValidUrl(gameName);
 
-        var scrapper = new DLsiteScrapper(Logger);
+        var scrapper = new DLsiteScrapper(Logger, Relay);
 
         if (!IsValidUrl(dlsiteLink) && !isGameNameIdOrUrl)
         {
@@ -294,48 +309,24 @@ public class DLsiteMetadataProvider(
                 null,
                 query =>
                 {
-                    var searchResult = new List<DLsiteSearchResult>();
+                    var searchResult = Search(query, null);
 
-                    if (settings.SearchCategory == "All categories")
+                    // DLsite leaves works it hides in this country out of its search: ask again from Japan.
+                    if (searchResult.Count == 0 && Relay != null && settings.SearchThroughJapanRelay)
                     {
-                        var searchTasks = settings.GetAvailableSearchCategory()
-                            .Where(category => category != "All categories")
-                            .Select(category => scrapper.ScrapSearchPage(
-                                DLsiteMetadataSettings.GetSearchCategoryPath(category),
-                                query,
-                                settings.MaxSearchResults,
-                                settings.GetSupportedLanguage(),
-                                settings.IncludeAiGeneratedWorks))
-                            .ToList();
-
-                        var searchResults = Task.WhenAll(searchTasks);
-
-                        searchResults.Wait();
-
-                        searchResults.Result
-                            .SelectMany(x => x)
-                            .ToList()
-                            .ForEach(game =>
-                            {
-                                var source = game.Link.Replace(DLsiteScrapper.SiteBaseUrl, "").Split('/');
-                                var addExcerpt = source.Length > 0 ? source[0] : "Unknown source";
-
-                                game.Excerpt += $"\n(From {addExcerpt})";
-                                searchResult.Add(game);
-                            });
-                    }
-                    else
-                    {
-                        var searchTask = scrapper.ScrapSearchPage(
-                            DLsiteMetadataSettings.GetSearchCategoryPath(settings.SearchCategory),
-                            query,
-                            settings.MaxSearchResults,
-                            settings.GetSupportedLanguage(),
-                            settings.IncludeAiGeneratedWorks);
-
-                        searchTask.Wait();
-
-                        searchResult.AddRange(searchTask.Result);
+                        try
+                        {
+                            Logger.Info($"Nothing found for \"{query}\", searching again through the Japan relay");
+                            searchResult = Relay.RunAsync(
+                                    session => Task.Run(() => Search(query, () => session.CreateHandler(true))),
+                                    false)
+                                .GetAwaiter().GetResult();
+                            foreach (var game in searchResult) game.Excerpt += "\n(found through the Japan relay)";
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.Warn(ex, "Search through the Japan relay failed");
+                        }
                     }
 
                     if (searchResult.Count == 0)
@@ -357,6 +348,57 @@ public class DLsiteMetadataProvider(
             dlsiteLink = selectedGame.Link;
         }
 
+        List<DLsiteSearchResult> Search(string query, Func<HttpClientHandler> createHandler)
+        {
+            var searchResult = new List<DLsiteSearchResult>();
+
+            if (settings.SearchCategory == "All categories")
+            {
+                var searchTasks = settings.GetAvailableSearchCategory()
+                    .Where(category => category != "All categories")
+                    .Select(category => scrapper.ScrapSearchPage(
+                        DLsiteMetadataSettings.GetSearchCategoryPath(category),
+                        query,
+                        settings.MaxSearchResults,
+                        settings.GetSupportedLanguage(),
+                        settings.IncludeAiGeneratedWorks,
+                        createHandler))
+                    .ToList();
+
+                var searchResults = Task.WhenAll(searchTasks);
+
+                searchResults.Wait();
+
+                searchResults.Result
+                    .SelectMany(x => x)
+                    .ToList()
+                    .ForEach(game =>
+                    {
+                        var source = game.Link.Replace(DLsiteScrapper.SiteBaseUrl, "").Split('/');
+                        var addExcerpt = source.Length > 0 ? source[0] : "Unknown source";
+
+                        game.Excerpt += $"\n(From {addExcerpt})";
+                        searchResult.Add(game);
+                    });
+            }
+            else
+            {
+                var searchTask = scrapper.ScrapSearchPage(
+                    DLsiteMetadataSettings.GetSearchCategoryPath(settings.SearchCategory),
+                    query,
+                    settings.MaxSearchResults,
+                    settings.GetSupportedLanguage(),
+                    settings.IncludeAiGeneratedWorks,
+                    createHandler);
+
+                searchTask.Wait();
+
+                searchResult.AddRange(searchTask.Result);
+            }
+
+            return searchResult;
+        }
+
         try
         {
             var link = dlsiteLink ?? gameName;
@@ -368,6 +410,7 @@ public class DLsiteMetadataProvider(
             _gameData = gameTask.Result;
 
             if (_gameData == null) Logger.Warn($"Failed to get metadata for {gameName ?? "the selected game"}");
+            else if (_gameData.ViaJapanRelay && Relay != null) StartRelayImages();
         }
         catch (AggregateException ae)
         {
@@ -386,6 +429,17 @@ public class DLsiteMetadataProvider(
                 );
             }
         }
+    }
+
+    private void StartRelayImages()
+    {
+        _relayImages = new RelayImages(Relay, relayImageDirectory ?? System.IO.Path.GetTempPath());
+        _relayImages.Prefetch([_gameData.MainImage, _gameData.Icon]);
+        // The picker shows every image; a background download only takes the first.
+        var backgrounds = IsBackgroundDownload
+            ? _gameData.ProductImages?.Take(1)
+            : _gameData.ProductImages;
+        if (backgrounds != null) _relayImages.Prefetch(backgrounds);
     }
 
     private List<MetadataField> GetAvailableFields()

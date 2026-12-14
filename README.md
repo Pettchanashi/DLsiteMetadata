@@ -55,6 +55,28 @@ If you can't find the game you're looking for in the search results, you can get
 
 In both cases, the plugin will fetch the metadata from the game page and set it to the game.
 
+### Region-locked works (Japan relay)
+
+Some works are hidden by DLsite outside Japan ("You cannot buy this product from the country/region you live in").
+For those, the plugin fetches the metadata (and the work's images) through a free Japanese
+[VPN Gate](https://www.vpngate.net/) relay:
+
+- It speaks OpenVPN itself, inside the plugin: nothing to install, no admin rights, no network adapter, no change to
+  your system's routes. Only the plugin's requests for region-locked works go through the relay; everything else on
+  your PC is untouched. It also works with another VPN (Mullvad, …) switched on: the relay connection simply goes
+  through it.
+- Three relays are tried at once and the first one through which DLsite answers like it does in Japan is used. It
+  stays open for a few minutes so a bulk metadata download reuses it, and it is tried first next time.
+- The relay list is cached and refreshed in the background when Playnite starts, so fetching never waits on
+  vpngate.net.
+- When a search finds nothing (DLsite leaves works it hides in your country out of its search), the search is asked
+  again through the relay.
+- Your HTTPS connection to DLsite is checked end to end against DLsite's real certificate; a relay only sees that you
+  talk to DLsite.
+
+Settings → *Region-locked works* turns this off, sets the per-relay timeout, and opens the relay log
+(`ExtensionsData\db03c8d9-…\JapanRelay\last-attempt.log`) if a fetch fails.
+
 ### Configuration
 
 You can configure the plugin by going to the plugin settings and setting the following values:
@@ -74,6 +96,9 @@ You can configure the plugin by going to the plugin settings and setting the fol
 | Include File Format as Features        | No             | This will include the File Format in the Features field in Playnite          |
 | Max Search Results                     | 30             | Maximum amount of search results that should appear                          |
 | Assign Game Product Format to Genres   | Yes            | This will assign work_type Product Format to the Genres field in Playnite    |
+| Fetch works hidden in my country through a Japanese VPN Gate relay | Yes | See *Region-locked works* above |
+| When a search finds nothing, search again through the relay | Yes | Finds works DLsite hides from searches in your country |
+| Relay connect timeout (seconds)        | 30             | How long one relay may take to connect (three are tried at once)             |
 
 ## Development
 

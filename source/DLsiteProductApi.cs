@@ -114,7 +114,7 @@ public class DLsiteProductApi
 
         var hiddenByCountry = (meta?["restriction"] as JObject)?["hiddenByCountry"];
         if (hiddenByCountry?.Type == JTokenType.Boolean && (bool)hiddenByCountry)
-            throw new ProductUnavailableException("You cannot buy this product from the country/region you live in");
+            throw new RegionLockedException("You cannot buy this product from the country/region you live in");
 
         if (code == 404)
         {

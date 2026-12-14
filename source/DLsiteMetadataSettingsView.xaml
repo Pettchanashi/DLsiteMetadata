@@ -57,5 +57,21 @@
             <ComboBox ItemsSource="{Binding Settings.MaxSearchResultsSteps}"
                       SelectedValue="{Binding Settings.MaxSearchResults}" />
         </StackPanel>
+
+        <TextBlock Text="Region-locked works" FontWeight="Bold" Margin="0, 20, 0, 5" />
+        <CheckBox Content="Fetch works hidden in my country through a Japanese VPN Gate relay" Margin="0, 0, 0, 5"
+                  IsChecked="{Binding Settings.UseJapanRelay}" />
+        <CheckBox Content="When a search finds nothing, search again through the relay" Margin="20, 0, 0, 5"
+                  IsEnabled="{Binding Settings.UseJapanRelay}"
+                  IsChecked="{Binding Settings.SearchThroughJapanRelay}" />
+        <StackPanel Orientation="Horizontal" Margin="20, 0, 0, 5" IsEnabled="{Binding Settings.UseJapanRelay}">
+            <TextBlock Text="Relay connect timeout (seconds):" Margin="0, 0, 5, 0" />
+            <ComboBox ItemsSource="{Binding Settings.RelayTimeoutSteps}"
+                      SelectedValue="{Binding Settings.RelayTimeoutSeconds}" />
+        </StackPanel>
+        <TextBlock TextWrapping="Wrap" Margin="20, 0, 0, 5" Opacity="0.7"
+                   Text="Only requests for region-locked works go through the relay, inside this plugin; the rest of your connection is untouched and it works with another VPN (Mullvad) on. Relays are volunteer servers listed by vpngate.net." />
+        <Button Content="Open relay log" HorizontalAlignment="Left" Margin="20, 0, 0, 0" Padding="10, 2"
+                Click="OpenRelayLog_Click" />
     </StackPanel>
 </UserControl>

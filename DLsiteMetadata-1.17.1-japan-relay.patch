@@ -1,0 +1,4422 @@
+diff --git a/.github/workflows/build-pext.yml b/.github/workflows/build-pext.yml
+new file mode 100644
+index 0000000..9af0b53
+--- /dev/null
++++ b/.github/workflows/build-pext.yml
+@@ -0,0 +1,46 @@
++name: Build .pext
++
++# Builds the plugin on Windows and uploads the installable .pext as a workflow artifact
++# (Actions tab → the run → Artifacts, or `gh run download`).
++on:
++  push:
++  workflow_dispatch:
++
++jobs:
++  pext:
++    runs-on: windows-latest
++    steps:
++      - uses: actions/checkout@v4
++
++      - uses: microsoft/setup-msbuild@v2
++
++      - uses: NuGet/setup-nuget@v2
++
++      - name: Restore
++        run: nuget restore source/DLsiteMetadata.sln
++
++      - name: Build
++        run: msbuild source/DLsiteMetadata.sln /restore /p:Configuration=Release /v:minimal
++
++      - name: Unit tests
++        env:
++          DLSITE_LIVE_TESTS: "0"
++        run: dotnet vstest tests/DLsiteMetadata.Tests/bin/Release/DLsiteMetadata.Tests.dll
++
++      - name: Pack
++        shell: pwsh
++        run: |
++          $version = (Select-String -Path source/extension.yaml -Pattern '^Version:\s*(.+)$').Matches[0].Groups[1].Value.Trim()
++          $name = "DLsiteMetadata_" + $version.Replace('.', '_')
++          $stage = "pext"
++          New-Item -ItemType Directory $stage | Out-Null
++          # Playnite provides its own SDK; symbols and XML docs are not needed at runtime.
++          Copy-Item source/bin/Release/* $stage -Recurse -Exclude 'Playnite.SDK.dll', '*.pdb', '*.xml'
++          Compress-Archive -Path "$stage/*" -DestinationPath "$name.zip"
++          Move-Item "$name.zip" "$name.pext"
++          "PEXT=$name.pext" >> $env:GITHUB_ENV
++
++      - uses: actions/upload-artifact@v4
++        with:
++          name: DLsiteMetadata-pext
++          path: ${{ env.PEXT }}
+diff --git a/README.md b/README.md
+index 3da7d48..0b1e80e 100644
+--- a/README.md
++++ b/README.md
+@@ -55,6 +55,28 @@ If you can't find the game you're looking for in the search results, you can get
+ 
+ In both cases, the plugin will fetch the metadata from the game page and set it to the game.
+ 
++### Region-locked works (Japan relay)
++
++Some works are hidden by DLsite outside Japan ("You cannot buy this product from the country/region you live in").
++For those, the plugin fetches the metadata (and the work's images) through a free Japanese
++[VPN Gate](https://www.vpngate.net/) relay:
++
++- It speaks OpenVPN itself, inside the plugin: nothing to install, no admin rights, no network adapter, no change to
++  your system's routes. Only the plugin's requests for region-locked works go through the relay; everything else on
++  your PC is untouched. It also works with another VPN (Mullvad, …) switched on: the relay connection simply goes
++  through it.
++- Three relays are tried at once and the first one through which DLsite answers like it does in Japan is used. It
++  stays open for a few minutes so a bulk metadata download reuses it, and it is tried first next time.
++- The relay list is cached and refreshed in the background when Playnite starts, so fetching never waits on
++  vpngate.net.
++- When a search finds nothing (DLsite leaves works it hides in your country out of its search), the search is asked
++  again through the relay.
++- Your HTTPS connection to DLsite is checked end to end against DLsite's real certificate; a relay only sees that you
++  talk to DLsite.
++
++Settings → *Region-locked works* turns this off, sets the per-relay timeout, and opens the relay log
++(`ExtensionsData\db03c8d9-…\JapanRelay\last-attempt.log`) if a fetch fails.
++
+ ### Configuration
+ 
+ You can configure the plugin by going to the plugin settings and setting the following values:
+@@ -74,6 +96,9 @@ You can configure the plugin by going to the plugin settings and setting the fol
+ | Include File Format as Features        | No             | This will include the File Format in the Features field in Playnite          |
+ | Max Search Results                     | 30             | Maximum amount of search results that should appear                          |
+ | Assign Game Product Format to Genres   | Yes            | This will assign work_type Product Format to the Genres field in Playnite    |
++| Fetch works hidden in my country through a Japanese VPN Gate relay | Yes | See *Region-locked works* above |
++| When a search finds nothing, search again through the relay | Yes | Finds works DLsite hides from searches in your country |
++| Relay connect timeout (seconds)        | 30             | How long one relay may take to connect (three are tried at once)             |
+ 
+ ## Development
+ 
+diff --git a/source/DLsiteMetadata.csproj b/source/DLsiteMetadata.csproj
+index 51d10ac..abd8e6c 100644
+--- a/source/DLsiteMetadata.csproj
++++ b/source/DLsiteMetadata.csproj
+@@ -96,8 +96,18 @@
+     <Compile Include="Enums\SupportedLanguages.cs" />
+     <Compile Include="Exceptions\DLsiteApiException.cs" />
+     <Compile Include="Exceptions\ProductUnavailableException.cs" />
++    <Compile Include="Exceptions\RegionLockedException.cs" />
+     <Compile Include="NuxtPayloadReader.cs"/>
+     <Compile Include="Properties\AssemblyInfo.cs"/>
++    <Compile Include="Relay\Apm.cs"/>
++    <Compile Include="Relay\JapanRelay.cs"/>
++    <Compile Include="Relay\LocalConnectProxy.cs"/>
++    <Compile Include="Relay\OpenVpnClient.cs"/>
++    <Compile Include="Relay\OpenVpnProtocol.cs"/>
++    <Compile Include="Relay\RelayTunnel.cs"/>
++    <Compile Include="Relay\UserTcpStack.cs"/>
++    <Compile Include="Relay\VpnGateList.cs"/>
++    <Compile Include="RelayImages.cs"/>
+     <Compile Include="SupportedLanguageNames.cs"/>
+   </ItemGroup>
+   <ItemGroup>
+diff --git a/source/DLsiteMetadataPlugin.cs b/source/DLsiteMetadataPlugin.cs
+index 11e484f..7db1f78 100644
+--- a/source/DLsiteMetadataPlugin.cs
++++ b/source/DLsiteMetadataPlugin.cs
+@@ -1,8 +1,12 @@
+ ﻿using System;
+ using System.Collections.Generic;
++using System.IO;
++using System.Threading.Tasks;
+ using System.Windows.Controls;
++using DLsiteMetadata.Relay;
+ using JetBrains.Annotations;
+ using Playnite.SDK;
++using Playnite.SDK.Events;
+ using Playnite.SDK.Plugins;
+ 
+ namespace DLsiteMetadata;
+@@ -10,7 +14,11 @@ namespace DLsiteMetadata;
+ [UsedImplicitly]
+ public class DLsiteMetadataPlugin : MetadataPlugin
+ {
++    private static readonly ILogger Logger = LogManager.GetLogger();
++
+     private readonly IPlayniteAPI _playniteApi;
++    private readonly JapanRelayOptions _relayOptions;
++    private readonly string _relayImageDirectory;
+ 
+     public DLsiteMetadataPlugin(IPlayniteAPI api) : base(api)
+     {
+@@ -20,6 +28,33 @@ public class DLsiteMetadataPlugin : MetadataPlugin
+         {
+             HasSettings = true
+         };
++
++        var relayDirectory = Path.Combine(GetPluginUserDataPath(), "JapanRelay");
++        _relayImageDirectory = Path.Combine(relayDirectory, "images");
++        _relayOptions = new JapanRelayOptions { DataDirectory = relayDirectory };
++        ApplyRelaySettings();
++        JapanRelay.Shared ??= new JapanRelay(_relayOptions, message => Logger.Info(message));
++    }
++
++    internal void ApplyRelaySettings()
++    {
++        _relayOptions.RelayTimeoutSeconds = Settings.Settings.RelayTimeoutSeconds;
++    }
++
++    public override void OnApplicationStarted(OnApplicationStartedEventArgs args)
++    {
++        if (!Settings.Settings.UseJapanRelay) return;
++        // Refresh the relay list in the background so a region-locked work never waits for vpngate.net.
++        Task.Delay(TimeSpan.FromSeconds(4)).ContinueWith(_ =>
++        {
++            RelayImages.CleanUp(_relayImageDirectory);
++            JapanRelay.Shared?.Prefetch();
++        });
++    }
++
++    public override void OnApplicationStopped(OnApplicationStoppedEventArgs args)
++    {
++        JapanRelay.Shared?.Dispose();
+     }
+ 
+     private DLsiteMetadataSettingsViewModel Settings { get; }
+@@ -49,7 +84,8 @@ public class DLsiteMetadataPlugin : MetadataPlugin
+ 
+     public override OnDemandMetadataProvider GetMetadataProvider(MetadataRequestOptions options)
+     {
+-        return new DLsiteMetadataProvider(_playniteApi, options, Settings.Settings);
++        return new DLsiteMetadataProvider(_playniteApi, options, Settings.Settings, JapanRelay.Shared,
++            _relayImageDirectory);
+     }
+ 
+     public override ISettings GetSettings(bool firstRunSettings)
+diff --git a/source/DLsiteMetadataProvider.cs b/source/DLsiteMetadataProvider.cs
+index d88a745..1f53160 100644
+--- a/source/DLsiteMetadataProvider.cs
++++ b/source/DLsiteMetadataProvider.cs
+@@ -1,9 +1,11 @@
+ ﻿using System;
+ using System.Collections.Generic;
+ using System.Linq;
++using System.Net.Http;
+ using System.Text.RegularExpressions;
+ using System.Threading.Tasks;
+ using DLsiteMetadata.Exceptions;
++using DLsiteMetadata.Relay;
+ using Playnite.SDK;
+ using Playnite.SDK.Models;
+ using Playnite.SDK.Plugins;
+@@ -13,7 +15,9 @@ namespace DLsiteMetadata;
+ public class DLsiteMetadataProvider(
+     IPlayniteAPI playniteApi,
+     MetadataRequestOptions options,
+-    DLsiteMetadataSettings settings)
++    DLsiteMetadataSettings settings,
++    JapanRelay japanRelay = null,
++    string relayImageDirectory = null)
+     : OnDemandMetadataProvider
+ {
+     private const string WorkIdPattern = @"(?:RJ|RE|BJ|VJ)(?:\d{6}|\d{8})";
+@@ -22,6 +26,11 @@ public class DLsiteMetadataProvider(
+     private List<MetadataField> _availableFields;
+ 
+     private DLsiteScrapperResult _gameData;
++
++    /// <summary>Set when the work came through the Japan relay: its images are fetched the same way.</summary>
++    private RelayImages _relayImages;
++
++    private JapanRelay Relay => settings.UseJapanRelay ? japanRelay : null;
+     private bool IsBackgroundDownload => options.IsBackgroundDownload;
+     public override List<MetadataField> AvailableFields => _availableFields ??= GetAvailableFields();
+ 
+@@ -160,7 +169,7 @@ public class DLsiteMetadataProvider(
+     {
+         if (!AvailableFields.Contains(MetadataField.Icon)) return base.GetIcon(args);
+ 
+-        return new MetadataFile(_gameData.Icon);
++        return _relayImages?.File(_gameData.Icon) ?? new MetadataFile(_gameData.Icon);
+     }
+ 
+     public override IEnumerable<MetadataProperty> GetDevelopers(GetMetadataFieldArgs args)
+@@ -255,7 +264,7 @@ public class DLsiteMetadataProvider(
+     {
+         if (!AvailableFields.Contains(MetadataField.CoverImage)) return base.GetCoverImage(args);
+ 
+-        return new MetadataFile(_gameData.MainImage);
++        return _relayImages?.File(_gameData.MainImage) ?? new MetadataFile(_gameData.MainImage);
+     }
+ 
+     public override MetadataFile GetBackgroundImage(GetMetadataFieldArgs args)
+@@ -265,14 +274,20 @@ public class DLsiteMetadataProvider(
+         if (IsBackgroundDownload)
+         {
+             var image = _gameData.ProductImages?.FirstOrDefault();
+-            return image is null ? base.GetBackgroundImage(args) : new MetadataFile(image);
++            if (image is null) return base.GetBackgroundImage(args);
++            return _relayImages?.File(image) ?? new MetadataFile(image);
+         }
+ 
+         var imageFileOption = playniteApi.Dialogs.ChooseImageFile(
+-            _gameData.ProductImages?.Select(image => new ImageFileOption(image)).ToList(),
++            _gameData.ProductImages?
++                .Select(image => new ImageFileOption(_relayImages?.LocalPathOrUrl(image) ?? image))
++                .ToList(),
+             "Select Background Image");
+ 
+-        return imageFileOption is null ? base.GetBackgroundImage(args) : new MetadataFile(imageFileOption.Path);
++        if (imageFileOption is null) return base.GetBackgroundImage(args);
++        return _relayImages != null
++            ? RelayImages.FromPicked(imageFileOption.Path)
++            : new MetadataFile(imageFileOption.Path);
+     }
+ 
+     private void GetMetadata()
+@@ -286,7 +301,7 @@ public class DLsiteMetadataProvider(
+ 
+         var isGameNameIdOrUrl = IsValidId(gameName) || IsValidUrl(gameName);
+ 
+-        var scrapper = new DLsiteScrapper(Logger);
++        var scrapper = new DLsiteScrapper(Logger, Relay);
+ 
+         if (!IsValidUrl(dlsiteLink) && !isGameNameIdOrUrl)
+         {
+@@ -294,48 +309,24 @@ public class DLsiteMetadataProvider(
+                 null,
+                 query =>
+                 {
+-                    var searchResult = new List<DLsiteSearchResult>();
++                    var searchResult = Search(query, null);
+ 
+-                    if (settings.SearchCategory == "All categories")
+-                    {
+-                        var searchTasks = settings.GetAvailableSearchCategory()
+-                            .Where(category => category != "All categories")
+-                            .Select(category => scrapper.ScrapSearchPage(
+-                                DLsiteMetadataSettings.GetSearchCategoryPath(category),
+-                                query,
+-                                settings.MaxSearchResults,
+-                                settings.GetSupportedLanguage(),
+-                                settings.IncludeAiGeneratedWorks))
+-                            .ToList();
+-
+-                        var searchResults = Task.WhenAll(searchTasks);
+-
+-                        searchResults.Wait();
+-
+-                        searchResults.Result
+-                            .SelectMany(x => x)
+-                            .ToList()
+-                            .ForEach(game =>
+-                            {
+-                                var source = game.Link.Replace(DLsiteScrapper.SiteBaseUrl, "").Split('/');
+-                                var addExcerpt = source.Length > 0 ? source[0] : "Unknown source";
+-
+-                                game.Excerpt += $"\n(From {addExcerpt})";
+-                                searchResult.Add(game);
+-                            });
+-                    }
+-                    else
++                    // DLsite leaves works it hides in this country out of its search: ask again from Japan.
++                    if (searchResult.Count == 0 && Relay != null && settings.SearchThroughJapanRelay)
+                     {
+-                        var searchTask = scrapper.ScrapSearchPage(
+-                            DLsiteMetadataSettings.GetSearchCategoryPath(settings.SearchCategory),
+-                            query,
+-                            settings.MaxSearchResults,
+-                            settings.GetSupportedLanguage(),
+-                            settings.IncludeAiGeneratedWorks);
+-
+-                        searchTask.Wait();
+-
+-                        searchResult.AddRange(searchTask.Result);
++                        try
++                        {
++                            Logger.Info($"Nothing found for \"{query}\", searching again through the Japan relay");
++                            searchResult = Relay.RunAsync(
++                                    session => Task.Run(() => Search(query, () => session.CreateHandler(true))),
++                                    false)
++                                .GetAwaiter().GetResult();
++                            foreach (var game in searchResult) game.Excerpt += "\n(found through the Japan relay)";
++                        }
++                        catch (Exception ex)
++                        {
++                            Logger.Warn(ex, "Search through the Japan relay failed");
++                        }
+                     }
+ 
+                     if (searchResult.Count == 0)
+@@ -357,6 +348,57 @@ public class DLsiteMetadataProvider(
+             dlsiteLink = selectedGame.Link;
+         }
+ 
++        List<DLsiteSearchResult> Search(string query, Func<HttpClientHandler> createHandler)
++        {
++            var searchResult = new List<DLsiteSearchResult>();
++
++            if (settings.SearchCategory == "All categories")
++            {
++                var searchTasks = settings.GetAvailableSearchCategory()
++                    .Where(category => category != "All categories")
++                    .Select(category => scrapper.ScrapSearchPage(
++                        DLsiteMetadataSettings.GetSearchCategoryPath(category),
++                        query,
++                        settings.MaxSearchResults,
++                        settings.GetSupportedLanguage(),
++                        settings.IncludeAiGeneratedWorks,
++                        createHandler))
++                    .ToList();
++
++                var searchResults = Task.WhenAll(searchTasks);
++
++                searchResults.Wait();
++
++                searchResults.Result
++                    .SelectMany(x => x)
++                    .ToList()
++                    .ForEach(game =>
++                    {
++                        var source = game.Link.Replace(DLsiteScrapper.SiteBaseUrl, "").Split('/');
++                        var addExcerpt = source.Length > 0 ? source[0] : "Unknown source";
++
++                        game.Excerpt += $"\n(From {addExcerpt})";
++                        searchResult.Add(game);
++                    });
++            }
++            else
++            {
++                var searchTask = scrapper.ScrapSearchPage(
++                    DLsiteMetadataSettings.GetSearchCategoryPath(settings.SearchCategory),
++                    query,
++                    settings.MaxSearchResults,
++                    settings.GetSupportedLanguage(),
++                    settings.IncludeAiGeneratedWorks,
++                    createHandler);
++
++                searchTask.Wait();
++
++                searchResult.AddRange(searchTask.Result);
++            }
++
++            return searchResult;
++        }
++
+         try
+         {
+             var link = dlsiteLink ?? gameName;
+@@ -368,6 +410,7 @@ public class DLsiteMetadataProvider(
+             _gameData = gameTask.Result;
+ 
+             if (_gameData == null) Logger.Warn($"Failed to get metadata for {gameName ?? "the selected game"}");
++            else if (_gameData.ViaJapanRelay && Relay != null) StartRelayImages();
+         }
+         catch (AggregateException ae)
+         {
+@@ -388,6 +431,17 @@ public class DLsiteMetadataProvider(
+         }
+     }
+ 
++    private void StartRelayImages()
++    {
++        _relayImages = new RelayImages(Relay, relayImageDirectory ?? System.IO.Path.GetTempPath());
++        _relayImages.Prefetch([_gameData.MainImage, _gameData.Icon]);
++        // The picker shows every image; a background download only takes the first.
++        var backgrounds = IsBackgroundDownload
++            ? _gameData.ProductImages?.Take(1)
++            : _gameData.ProductImages;
++        if (backgrounds != null) _relayImages.Prefetch(backgrounds);
++    }
++
+     private List<MetadataField> GetAvailableFields()
+     {
+         if (_gameData == null) GetMetadata();
+diff --git a/source/DLsiteMetadataSettings.cs b/source/DLsiteMetadataSettings.cs
+index 202c4d2..ab71779 100644
+--- a/source/DLsiteMetadataSettings.cs
++++ b/source/DLsiteMetadataSettings.cs
+@@ -25,6 +25,10 @@ public class DLsiteMetadataSettings : ObservableObject
+     private string _searchCategory = "All categories";
+     private string _supportedLanguagesMappingTarget = "None";
+ 
++    private bool _useJapanRelay = true;
++    private bool _searchThroughJapanRelay = true;
++    private int _relayTimeoutSeconds = 30;
++
+     [DontSerialize]
+     public List<string> AvailableSearchCategory { get; } =
+     [
+@@ -58,6 +62,14 @@ public class DLsiteMetadataSettings : ObservableObject
+         100
+     ];
+ 
++    [DontSerialize]
++    public List<int> RelayTimeoutSteps { get; } =
++    [
++        15,
++        30,
++        60
++    ];
++
+     [DontSerialize]
+     public List<string> AvailableLanguages { get; } =
+     [
+@@ -155,6 +167,27 @@ public class DLsiteMetadataSettings : ObservableObject
+         set => SetValue(ref _maxSearchResults, value);
+     }
+ 
++    /// <summary>Works DLsite hides in the user's country are fetched through a Japanese VPN Gate relay.</summary>
++    public bool UseJapanRelay
++    {
++        get => _useJapanRelay;
++        set => SetValue(ref _useJapanRelay, value);
++    }
++
++    /// <summary>When a DLsite search finds nothing, it is asked again through the Japan relay.</summary>
++    public bool SearchThroughJapanRelay
++    {
++        get => _searchThroughJapanRelay;
++        set => SetValue(ref _searchThroughJapanRelay, value);
++    }
++
++    /// <summary>How long one relay may take to connect (three are tried at once).</summary>
++    public int RelayTimeoutSeconds
++    {
++        get => _relayTimeoutSeconds;
++        set => SetValue(ref _relayTimeoutSeconds, value);
++    }
++
+     public SupportedLanguages GetSupportedLanguage()
+     {
+         return _pageLanguage switch
+@@ -243,6 +276,7 @@ public class DLsiteMetadataSettingsViewModel : ObservableObject, ISettings
+         // Code executed when user decides to confirm changes made since BeginEdit was called.
+         // This method should save settings made to Option1 and Option2.
+         _plugin.SavePluginSettings(Settings);
++        _plugin.ApplyRelaySettings();
+     }
+ 
+     public bool VerifySettings(out List<string> errors)
+@@ -267,6 +301,9 @@ public class DLsiteMetadataSettingsViewModel : ObservableObject, ISettings
+         if (!Settings.MaxSearchResultsSteps.Contains(Settings.MaxSearchResults))
+             errors.Add("Selected search results is not in the list of steps.");
+ 
++        if (!Settings.RelayTimeoutSteps.Contains(Settings.RelayTimeoutSeconds))
++            errors.Add("Selected relay timeout is not in the list of steps.");
++
+         return true;
+     }
+ }
+\ No newline at end of file
+diff --git a/source/DLsiteMetadataSettingsView.xaml b/source/DLsiteMetadataSettingsView.xaml
+index decd1d9..1e45753 100644
+--- a/source/DLsiteMetadataSettingsView.xaml
++++ b/source/DLsiteMetadataSettingsView.xaml
+@@ -57,5 +57,21 @@
+             <ComboBox ItemsSource="{Binding Settings.MaxSearchResultsSteps}"
+                       SelectedValue="{Binding Settings.MaxSearchResults}" />
+         </StackPanel>
++
++        <TextBlock Text="Region-locked works" FontWeight="Bold" Margin="0, 20, 0, 5" />
++        <CheckBox Content="Fetch works hidden in my country through a Japanese VPN Gate relay" Margin="0, 0, 0, 5"
++                  IsChecked="{Binding Settings.UseJapanRelay}" />
++        <CheckBox Content="When a search finds nothing, search again through the relay" Margin="20, 0, 0, 5"
++                  IsEnabled="{Binding Settings.UseJapanRelay}"
++                  IsChecked="{Binding Settings.SearchThroughJapanRelay}" />
++        <StackPanel Orientation="Horizontal" Margin="20, 0, 0, 5" IsEnabled="{Binding Settings.UseJapanRelay}">
++            <TextBlock Text="Relay connect timeout (seconds):" Margin="0, 0, 5, 0" />
++            <ComboBox ItemsSource="{Binding Settings.RelayTimeoutSteps}"
++                      SelectedValue="{Binding Settings.RelayTimeoutSeconds}" />
++        </StackPanel>
++        <TextBlock TextWrapping="Wrap" Margin="20, 0, 0, 5" Opacity="0.7"
++                   Text="Only requests for region-locked works go through the relay, inside this plugin; the rest of your connection is untouched and it works with another VPN (Mullvad) on. Relays are volunteer servers listed by vpngate.net." />
++        <Button Content="Open relay log" HorizontalAlignment="Left" Margin="20, 0, 0, 0" Padding="10, 2"
++                Click="OpenRelayLog_Click" />
+     </StackPanel>
+ </UserControl>
+\ No newline at end of file
+diff --git a/source/DLsiteMetadataSettingsView.xaml.cs b/source/DLsiteMetadataSettingsView.xaml.cs
+index 93471d2..a9d340f 100644
+--- a/source/DLsiteMetadataSettingsView.xaml.cs
++++ b/source/DLsiteMetadataSettingsView.xaml.cs
+@@ -1,4 +1,9 @@
+-﻿using System.Windows.Controls;
++﻿using System;
++using System.Diagnostics;
++using System.IO;
++using System.Windows;
++using System.Windows.Controls;
++using DLsiteMetadata.Relay;
+ 
+ namespace DLsiteMetadata;
+ 
+@@ -8,4 +13,19 @@ public partial class DLsiteMetadataSettingsView : UserControl
+     {
+         InitializeComponent();
+     }
++
++    private void OpenRelayLog_Click(object sender, RoutedEventArgs e)
++    {
++        var log = JapanRelay.Shared?.AttemptLogPath;
++        try
++        {
++            if (log != null && File.Exists(log)) Process.Start(log);
++            else if (log != null && Directory.Exists(Path.GetDirectoryName(log))) Process.Start(Path.GetDirectoryName(log));
++            else MessageBox.Show("The Japan relay has not been used yet.", "DLsite");
++        }
++        catch (Exception ex)
++        {
++            MessageBox.Show($"Could not open {log}: {ex.Message}", "DLsite");
++        }
++    }
+ }
+\ No newline at end of file
+diff --git a/source/DLsiteProductApi.cs b/source/DLsiteProductApi.cs
+index 8feddf0..4a76603 100644
+--- a/source/DLsiteProductApi.cs
++++ b/source/DLsiteProductApi.cs
+@@ -114,7 +114,7 @@ public class DLsiteProductApi
+ 
+         var hiddenByCountry = (meta?["restriction"] as JObject)?["hiddenByCountry"];
+         if (hiddenByCountry?.Type == JTokenType.Boolean && (bool)hiddenByCountry)
+-            throw new ProductUnavailableException("You cannot buy this product from the country/region you live in");
++            throw new RegionLockedException("You cannot buy this product from the country/region you live in");
+ 
+         if (code == 404)
+         {
+diff --git a/source/DLsiteScrapper.cs b/source/DLsiteScrapper.cs
+index 695bf03..3309535 100644
+--- a/source/DLsiteScrapper.cs
++++ b/source/DLsiteScrapper.cs
+@@ -8,11 +8,15 @@ using System.Threading.Tasks;
+ using AngleSharp;
+ using AngleSharp.Extensions;
+ using DLsiteMetadata.Enums;
++using DLsiteMetadata.Exceptions;
++using DLsiteMetadata.Relay;
++using Newtonsoft.Json.Linq;
+ using Playnite.SDK;
+ 
+ namespace DLsiteMetadata;
+ 
+-public class DLsiteScrapper(ILogger logger)
++/// <param name="japanRelay">When set, works DLsite hides outside Japan are fetched through a Japanese VPN Gate relay.</param>
++public class DLsiteScrapper(ILogger logger, JapanRelay japanRelay = null)
+ {
+     private const SupportedLanguages DefaultLanguage = SupportedLanguages.en_US;
+ 
+@@ -39,9 +43,53 @@ public class DLsiteScrapper(ILogger logger)
+         var productId = match.Groups["id"].Value.ToUpperInvariant();
+         var site = match.Groups["site"].Value.ToLowerInvariant();
+ 
+-        var product = await new DLsiteProductApi(logger).FetchProductAsync(productId, site, language);
++        JObject product;
++        var viaJapan = false;
++        try
++        {
++            product = await new DLsiteProductApi(logger).FetchProductAsync(productId, site, language)
++                .ConfigureAwait(false);
++        }
++        catch (RegionLockedException) when (japanRelay != null)
++        {
++            logger.Info($"{productId} is hidden outside Japan, fetching it through a Japanese VPN Gate relay");
++            product = await FetchThroughJapanAsync(productId, site, language).ConfigureAwait(false);
++            viaJapan = true;
++        }
++
++        var result = DLsiteProductMapper.Map(product, language, categoryMappingTarget);
++        result.ViaJapanRelay = viaJapan;
++        return result;
++    }
+ 
+-        return DLsiteProductMapper.Map(product, language, categoryMappingTarget);
++    private async Task<JObject> FetchThroughJapanAsync(string productId, string site, SupportedLanguages language)
++    {
++        try
++        {
++            return await japanRelay.RunAsync(async session =>
++                {
++                    try
++                    {
++                        return await new DLsiteProductApi(logger, session.Client)
++                            .FetchProductAsync(productId, site, language).ConfigureAwait(false);
++                    }
++                    catch (RegionLockedException)
++                    {
++                        throw new RelayNotInJapanException("DLsite still hides the work through this relay");
++                    }
++                },
++                // DLsite answering strangely (an error page instead of JSON) also says "try another relay".
++                isRelayProblem: ex => ex is DLsiteApiException).ConfigureAwait(false);
++        }
++        catch (RelayNotInJapanException)
++        {
++            throw new RegionLockedException("DLsite hides this work even from Japan");
++        }
++        catch (JapanRelayException ex)
++        {
++            throw new RegionLockedException(
++                $"This work is hidden in your country and the Japan relay did not work: {ex.Message}");
++        }
+     }
+ 
+     public async Task<List<DLsiteSearchResult>> ScrapSearchPage(
+@@ -49,7 +97,8 @@ public class DLsiteScrapper(ILogger logger)
+         string query,
+         int maxSearchResults = 30,
+         SupportedLanguages language = DefaultLanguage,
+-        bool includeAiGeneratedWorks = false
++        bool includeAiGeneratedWorks = false,
++        Func<HttpClientHandler> createHandler = null
+     )
+     {
+         var aiFilter = includeAiGeneratedWorks ? "/work_category[4]/ai" : string.Empty;
+@@ -77,7 +126,9 @@ public class DLsiteScrapper(ILogger logger)
+ 
+         searchUrl = string.Format(searchUrl, searchCategory, query, maxSearchResults, language.ToString());
+ 
+-        var handler = new HttpClientHandler { UseCookies = true, CookieContainer = new CookieContainer() };
++        var handler = createHandler?.Invoke() ?? new HttpClientHandler();
++        handler.UseCookies = true;
++        handler.CookieContainer = new CookieContainer();
+         var baseUri = new Uri(SiteBaseUrl);
+ 
+         handler.CookieContainer.Add(baseUri, new Cookie("locale", language.ToString(), "/", ".dlsite.com"));
+diff --git a/source/DLsiteScrapperResult.cs b/source/DLsiteScrapperResult.cs
+index 4653e44..b3d1059 100644
+--- a/source/DLsiteScrapperResult.cs
++++ b/source/DLsiteScrapperResult.cs
+@@ -36,6 +36,9 @@ public class DLsiteScrapperResult
+     [CanBeNull] public List<string> ProductImages { get; set; }
+     [CanBeNull] public string Title { get; set; }
+     [CanBeNull] public List<string> VoiceActors { get; set; }
++
++    /// <summary>The work is hidden outside Japan and was fetched through the Japan relay (its images may be too).</summary>
++    public bool ViaJapanRelay { get; set; }
+ }
+ 
+ public class DLsiteSearchResult
+diff --git a/source/Exceptions/RegionLockedException.cs b/source/Exceptions/RegionLockedException.cs
+new file mode 100644
+index 0000000..bc218f8
+--- /dev/null
++++ b/source/Exceptions/RegionLockedException.cs
+@@ -0,0 +1,7 @@
++namespace DLsiteMetadata.Exceptions;
++
++/// <summary>DLsite hides the product in the country the request came from (it can still be fetched from Japan).</summary>
++public class RegionLockedException : ProductUnavailableException
++{
++    public RegionLockedException(string message) : base(message) { }
++}
+diff --git a/source/Properties/AssemblyInfo.cs b/source/Properties/AssemblyInfo.cs
+index c83b0d5..2384eca 100644
+--- a/source/Properties/AssemblyInfo.cs
++++ b/source/Properties/AssemblyInfo.cs
+@@ -33,4 +33,5 @@ using System.Runtime.InteropServices;
+ // by using the '*' as shown below:
+ // [assembly: AssemblyVersion("1.0.*")]
+ [assembly: AssemblyVersion("1.0.0.0")]
++[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("DLsiteMetadata.Tests")]
+ [assembly: AssemblyFileVersion("1.0.0.0")]
+\ No newline at end of file
+diff --git a/source/Relay/Apm.cs b/source/Relay/Apm.cs
+new file mode 100644
+index 0000000..e285a4a
+--- /dev/null
++++ b/source/Relay/Apm.cs
+@@ -0,0 +1,56 @@
++using System;
++using System.Net;
++using System.Net.Sockets;
++using System.Threading.Tasks;
++
++namespace DLsiteMetadata.Relay;
++
++/// <summary>Begin/End wrappers over tasks: .NET Framework's SslStream drives its inner stream with BeginRead/BeginWrite.</summary>
++internal static class Apm
++{
++    public static IAsyncResult Begin<T>(Task<T> task, AsyncCallback callback, object state)
++    {
++        var tcs = new TaskCompletionSource<T>(state);
++        task.ContinueWith(t =>
++        {
++            if (t.IsFaulted) tcs.TrySetException(t.Exception!.InnerExceptions);
++            else if (t.IsCanceled) tcs.TrySetCanceled();
++            else tcs.TrySetResult(t.Result);
++            callback?.Invoke(tcs.Task);
++        }, TaskScheduler.Default);
++        return tcs.Task;
++    }
++
++    public static IAsyncResult Begin(Task task, AsyncCallback callback, object state)
++    {
++        return Begin(task.ContinueWith(t =>
++        {
++            t.GetAwaiter().GetResult();
++            return true;
++        }, TaskScheduler.Default), callback, state);
++    }
++
++    public static T End<T>(IAsyncResult result)
++    {
++        return ((Task<T>)result).GetAwaiter().GetResult();
++    }
++
++    public static void End(IAsyncResult result)
++    {
++        ((Task<bool>)result).GetAwaiter().GetResult();
++    }
++}
++
++internal static class RelayDns
++{
++    /// <summary>An IPv4 address for a host name (the tunnel only carries IPv4).</summary>
++    public static async Task<IPAddress> ResolveAsync(string host)
++    {
++        if (IPAddress.TryParse(host, out var ip)) return ip;
++        var addresses = await Dns.GetHostAddressesAsync(host).ConfigureAwait(false);
++        foreach (var a in addresses)
++            if (a.AddressFamily == AddressFamily.InterNetwork)
++                return a;
++        throw new SocketException((int)SocketError.HostNotFound);
++    }
++}
+diff --git a/source/Relay/JapanRelay.cs b/source/Relay/JapanRelay.cs
+new file mode 100644
+index 0000000..b352f88
+--- /dev/null
++++ b/source/Relay/JapanRelay.cs
+@@ -0,0 +1,498 @@
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Linq;
++using System.Net;
++using System.Net.Http;
++using System.Net.Sockets;
++using System.Threading;
++using System.Threading.Tasks;
++
++namespace DLsiteMetadata.Relay;
++
++/// <summary>Thrown by relay work when DLsite still treats the relay as outside Japan.</summary>
++public class RelayNotInJapanException : Exception
++{
++    public RelayNotInJapanException(string message) : base(message) { }
++}
++
++/// <summary>No relay could be used.</summary>
++public class JapanRelayException : Exception
++{
++    public JapanRelayException(string message) : base(message) { }
++    public JapanRelayException(string message, Exception inner) : base(message, inner) { }
++}
++
++public sealed class JapanRelayOptions
++{
++    /// <summary>Folder for the relay list cache, the last good relay and <c>last-attempt.log</c>.</summary>
++    public string DataDirectory;
++
++    /// <summary>How long one relay may take to connect.</summary>
++    public int RelayTimeoutSeconds = 30;
++
++    /// <summary>Relays tried per session (the last good one first, then the fastest).</summary>
++    public int MaxRelays = 8;
++
++    /// <summary>Relays tried at the same time: dead relays are common and each would cost a whole timeout.</summary>
++    public int Parallel = 3;
++
++    /// <summary>An open relay is kept this long after its last use, so the next work does not reconnect.</summary>
++    public TimeSpan IdleClose = TimeSpan.FromMinutes(5);
++
++    // Test hooks.
++    internal Func<string, Task<IPAddress>> Resolve;
++    internal Func<string, bool> AllowHost;
++    internal Func<IWebProxy, HttpClientHandler> CreateHandler;
++    internal Func<CancellationToken, Task<string>> DownloadList;
++}
++
++/// <summary>One open, working relay: requests through <see cref="Client" /> leave from Japan.</summary>
++public sealed class RelaySession : IDisposable
++{
++    private readonly Func<IWebProxy, HttpClientHandler> _createHandler;
++    internal readonly LocalConnectProxy Proxy;
++    internal readonly RelayTunnel Tunnel;
++
++    internal RelaySession(RelayTunnel tunnel, LocalConnectProxy proxy, string relayIp,
++        Func<IWebProxy, HttpClientHandler> createHandler)
++    {
++        Tunnel = tunnel;
++        Proxy = proxy;
++        RelayIp = relayIp;
++        WebProxy = new WebProxy(proxy.Address);
++        _createHandler = createHandler;
++        try
++        {
++            // .NET Framework allows 2 connections per proxy by default; requests run in parallel.
++            ServicePointManager.FindServicePoint(proxy.Address).ConnectionLimit = 8;
++        }
++        catch
++        {
++            // Not on .NET Framework.
++        }
++
++        Client = new HttpClient(CreateHandler(false)) { Timeout = TimeSpan.FromSeconds(30) };
++    }
++
++    public string RelayIp { get; }
++    public bool Verified { get; internal set; }
++    public bool Alive => Tunnel.Alive;
++    public IWebProxy WebProxy { get; }
++
++    /// <summary>Shared client: no cookies, gzip (the relay is the slow part), 30 s timeout.</summary>
++    public HttpClient Client { get; }
++
++    /// <summary>A handler that goes through this relay, for callers that need their own (cookies).</summary>
++    public HttpClientHandler CreateHandler(bool useCookies)
++    {
++        var handler = _createHandler?.Invoke(WebProxy) ?? new HttpClientHandler();
++        handler.Proxy = WebProxy;
++        handler.UseProxy = true;
++        handler.UseCookies = useCookies;
++        handler.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
++        return handler;
++    }
++
++    public void Dispose()
++    {
++        Client.Dispose();
++        Proxy.Dispose();
++        Tunnel.Dispose();
++    }
++}
++
++/// <summary>
++///     Requests from a Japanese IP through a VPN Gate relay, for works DLsite hides outside Japan. Same design as the
++///     DLsite Backlogger's built-in Japan relay: relays are raced three at a time, a relay counts only once DLsite
++///     answers through it as it does in Japan, the working relay stays open for the next works (bulk metadata
++///     downloads) and is tried first next time, and the relay list is cached so nothing waits on vpngate.net.
++/// </summary>
++public sealed class JapanRelay : IDisposable
++{
++    private readonly JapanRelayOptions _options;
++    private readonly Action<string> _log;
++    private readonly VpnGateList _list;
++    private readonly SemaphoreSlim _acquire = new(1, 1);
++    private readonly object _lock = new();
++    private readonly List<string> _attemptLines = [];
++    private readonly Timer _idleTimer;
++    private RelaySession _session;
++    private int _inUse;
++    private DateTime _lastUse = DateTime.UtcNow;
++
++    public JapanRelay(JapanRelayOptions options, Action<string> log)
++    {
++        _options = options;
++        _log = log ?? (_ => { });
++        _list = new VpnGateList(options.DataDirectory, _log, options.DownloadList);
++        _idleTimer = new Timer(_ => CloseIfIdle(), null, 15000, 15000);
++    }
++
++    public static JapanRelay Shared { get; set; }
++
++    public string AttemptLogPath => Path.Combine(_options.DataDirectory, "last-attempt.log");
++
++    /// <summary>Refreshes the relay list in the background when it is not fresh.</summary>
++    public void Prefetch()
++    {
++        try
++        {
++            _list.Prefetch();
++        }
++        catch (Exception ex)
++        {
++            _log($"VPN Gate list prefetch failed: {ex.Message}");
++        }
++    }
++
++    /// <summary>
++    ///     Runs <paramref name="work" /> through a Japanese relay, opening one if none is open. The first work on a
++    ///     new relay also checks it: work that throws <see cref="RelayNotInJapanException" /> or fails on the network
++    ///     (or by <paramref name="isRelayProblem" />) moves on to the next relay. Any other exception means the site
++    ///     answered through the relay, which therefore works.
++    /// </summary>
++    /// <param name="verifies">Whether a successful answer proves DLsite sees the relay as Japanese.</param>
++    public async Task<T> RunAsync<T>(Func<RelaySession, Task<T>> work, bool verifies = true,
++        Func<Exception, bool> isRelayProblem = null, CancellationToken cancel = default)
++    {
++        bool RelayProblem(Exception ex) => IsNetworkFailure(ex, cancel) || (isRelayProblem?.Invoke(ex) ?? false);
++
++        for (var drops = 0; drops < 3;)
++        {
++            var session = Current();
++            if (session != null)
++            {
++                Interlocked.Increment(ref _inUse);
++                try
++                {
++                    var result = await work(session).ConfigureAwait(false);
++                    if (verifies) session.Verified = true;
++                    return result;
++                }
++                catch (RelayNotInJapanException) when (!session.Verified)
++                {
++                    Drop(session, "DLsite does not see this relay as Japan");
++                    drops++;
++                    continue;
++                }
++                catch (Exception ex) when (RelayProblem(ex) && !session.Alive)
++                {
++                    Drop(session, $"connection lost: {ex.Message}");
++                    drops++;
++                    continue;
++                }
++                finally
++                {
++                    _lastUse = DateTime.UtcNow;
++                    Interlocked.Decrement(ref _inUse);
++                }
++            }
++
++            await _acquire.WaitAsync(cancel).ConfigureAwait(false);
++            try
++            {
++                if (Current() != null) continue;
++                Interlocked.Increment(ref _inUse);
++                try
++                {
++                    return await OpenAndRun(work, verifies, RelayProblem, cancel).ConfigureAwait(false);
++                }
++                finally
++                {
++                    _lastUse = DateTime.UtcNow;
++                    Interlocked.Decrement(ref _inUse);
++                }
++            }
++            finally
++            {
++                _acquire.Release();
++            }
++        }
++
++        throw new JapanRelayException("The Japan relay kept dropping the connection. Try again later.");
++    }
++
++    private RelaySession Current()
++    {
++        lock (_lock)
++        {
++            if (_session != null && !_session.Alive)
++            {
++                Note($"[{_session.RelayIp}] relay connection lost: {_session.Tunnel.DownReason}");
++                _session.Dispose();
++                _session = null;
++            }
++
++            return _session;
++        }
++    }
++
++    private void Drop(RelaySession session, string why)
++    {
++        lock (_lock)
++        {
++            if (_session == session) _session = null;
++        }
++
++        Note($"[{session.RelayIp}] closing: {why}");
++        session.Dispose();
++    }
++
++    private void CloseIfIdle()
++    {
++        RelaySession idle = null;
++        lock (_lock)
++        {
++            if (_session != null && Volatile.Read(ref _inUse) == 0 &&
++                DateTime.UtcNow - _lastUse > _options.IdleClose)
++            {
++                idle = _session;
++                _session = null;
++            }
++        }
++
++        if (idle == null) return;
++        Note($"[{idle.RelayIp}] idle for {_options.IdleClose.TotalMinutes:0} min; closing");
++        idle.Dispose();
++    }
++
++    private static bool IsNetworkFailure(Exception ex, CancellationToken cancel)
++    {
++        if (ex is AggregateException agg && agg.InnerExceptions.Count == 1) ex = agg.InnerException;
++        return ex is HttpRequestException or IOException or SocketException or WebException ||
++               (ex is OperationCanceledException && !cancel.IsCancellationRequested);
++    }
++
++    // ---------------- opening a relay ----------------
++
++    private sealed class Attempt
++    {
++        public VpnGateRelay Relay;
++        public RelayTunnel Tunnel;
++        public Exception Error;
++    }
++
++    private async Task<T> OpenAndRun<T>(Func<RelaySession, Task<T>> work, bool verifies,
++        Func<Exception, bool> relayProblem, CancellationToken cancel)
++    {
++        lock (_lock) _attemptLines.Clear();
++        var preferred = _list.ReadLastGoodIp();
++        var (text, update) = _list.ListNow();
++        var relays = new List<VpnGateRelay>();
++        if (text != null)
++        {
++            try
++            {
++                relays = VpnGateList.Order(VpnGateList.Parse(text), preferred, _options.MaxRelays);
++            }
++            catch (InvalidDataException ex)
++            {
++                Note($"cached relay list unreadable: {ex.Message}");
++            }
++        }
++
++        if (relays.Count == 0)
++        {
++            var lastGood = _list.ReadLastGood();
++            if (lastGood != null) relays.Add(lastGood);
++        }
++
++        if (relays.Count == 0)
++        {
++            if (update == null) throw new JapanRelayException("No VPN Gate relay list is available.");
++            Note("waiting for the VPN Gate relay list…");
++            try
++            {
++                relays = VpnGateList.Order(VpnGateList.Parse(await update.ConfigureAwait(false)), preferred,
++                    _options.MaxRelays);
++            }
++            catch (Exception ex)
++            {
++                throw new JapanRelayException($"Could not fetch the VPN Gate relay list: {ex.Message}", ex);
++            }
++
++            update = null;
++            if (relays.Count == 0) throw new JapanRelayException("VPN Gate lists no usable Japanese relays right now.");
++        }
++
++        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancel);
++        var pending = new List<Task<Attempt>>();
++        var failures = new List<string>();
++        var next = 0;
++        var width = Math.Max(1, _options.Parallel);
++
++        try
++        {
++            while (true)
++            {
++                cancel.ThrowIfCancellationRequested();
++                while (pending.Count < width && next < relays.Count) pending.Add(Launch(relays[next++], stop.Token));
++                if (pending.Count == 0 && update == null) break;
++                if (pending.Count > 0)
++                    Note($"connecting to {next - pending.Count + 1}–{next} of {relays.Count} relay(s)");
++                else
++                    Note("the relays on file did not work: waiting for the fresh VPN Gate list");
++
++                var waitOn = pending.Cast<Task>().ToList();
++                if (update != null) waitOn.Add(update);
++                var done = await Task.WhenAny(waitOn).ConfigureAwait(false);
++
++                if (done == update)
++                {
++                    var tried = new HashSet<string>(relays.Take(next).Select(r => r.Ip));
++                    try
++                    {
++                        var fresh = VpnGateList.Order(VpnGateList.Parse(update.Result), preferred, int.MaxValue)
++                            .Where(r => !tried.Contains(r.Ip)).Take(_options.MaxRelays).ToList();
++                        relays = relays.Take(next).Concat(fresh).ToList();
++                        Note($"fresh VPN Gate list: {fresh.Count} relay(s) queued");
++                    }
++                    catch (Exception ex)
++                    {
++                        Note($"VPN Gate list download failed, keeping the cached one: {ex.GetBaseException().Message}");
++                    }
++
++                    update = null;
++                    continue;
++                }
++
++                var attemptTask = (Task<Attempt>)done;
++                pending.Remove(attemptTask);
++                var attempt = attemptTask.Result;
++                var ip = attempt.Relay.Ip;
++                if (attempt.Error != null)
++                {
++                    failures.Add($"{ip}: {attempt.Error.Message}");
++                    continue;
++                }
++
++                RelaySession session;
++                try
++                {
++                    var proxy = new LocalConnectProxy(attempt.Tunnel, m => Note($"[{ip}] {m}"), _options.Resolve,
++                        _options.AllowHost);
++                    session = new RelaySession(attempt.Tunnel, proxy, ip, _options.CreateHandler);
++                }
++                catch (Exception ex)
++                {
++                    attempt.Tunnel.Dispose();
++                    throw new JapanRelayException($"Could not start the local relay proxy: {ex.Message}", ex);
++                }
++
++                var t0 = DateTime.UtcNow;
++                T result;
++                try
++                {
++                    result = await work(session).ConfigureAwait(false);
++                }
++                catch (RelayNotInJapanException)
++                {
++                    failures.Add($"{ip}: DLsite did not answer like it does in Japan");
++                    Note($"[{ip}] DLsite does not see this relay as Japan; next relay");
++                    session.Dispose();
++                    continue;
++                }
++                catch (Exception ex) when (relayProblem(ex))
++                {
++                    failures.Add($"{ip}: {ex.GetBaseException().Message}");
++                    Note($"[{ip}] request through the relay failed: {ex.GetBaseException().Message}");
++                    session.Dispose();
++                    continue;
++                }
++                catch
++                {
++                    // DLsite answered (for example "not found"): the relay itself works.
++                    Keep(session, attempt.Relay, verifies, stop);
++                    throw;
++                }
++
++                Note($"[{ip}] first answer in {(DateTime.UtcNow - t0).TotalSeconds:0.0} s; relay works");
++                Keep(session, attempt.Relay, verifies, stop);
++                return result;
++            }
++        }
++        finally
++        {
++            // Losers: stop their handshakes, close any that still manage to connect.
++            stop.Cancel();
++            foreach (var p in pending)
++                _ = p.ContinueWith(t => t.Result.Tunnel?.Dispose(), TaskScheduler.Default);
++        }
++
++        var message = $"No Japan relay worked (tried {next}). Try again later.";
++        if (failures.Count > 0) message += "\n" + string.Join("\n", failures.Skip(Math.Max(0, failures.Count - 5)));
++        Note(message);
++        throw new JapanRelayException(message);
++    }
++
++    private void Keep(RelaySession session, VpnGateRelay relay, bool verifies, CancellationTokenSource stop)
++    {
++        stop.Cancel();
++        session.Verified = verifies;
++        lock (_lock)
++        {
++            _session?.Dispose();
++            _session = session;
++        }
++
++        if (verifies) _list.WriteLastGood(relay);
++    }
++
++    private async Task<Attempt> Launch(VpnGateRelay relay, CancellationToken stop)
++    {
++        var tag = $"[{relay.Ip}]";
++        var t0 = DateTime.UtcNow;
++        Note($"{tag} connecting ({relay.Protocol}, {relay.SpeedMbps:0} Mbps)");
++        try
++        {
++            var tunnel = await RelayTunnel.OpenAsync(relay.Config, m => Note($"{tag} {m}"),
++                TimeSpan.FromSeconds(Math.Max(5, _options.RelayTimeoutSeconds)), stop).ConfigureAwait(false);
++            Note($"{tag} handshake done in {(DateTime.UtcNow - t0).TotalSeconds:0.0} s");
++            if (stop.IsCancellationRequested)
++            {
++                tunnel.Dispose();
++                return new Attempt { Relay = relay, Error = new IOException("Stopped: another relay answered first") };
++            }
++
++            return new Attempt { Relay = relay, Tunnel = tunnel };
++        }
++        catch (Exception ex)
++        {
++            Note($"{tag} failed after {(DateTime.UtcNow - t0).TotalSeconds:0.0} s: {ex.Message}");
++            return new Attempt { Relay = relay, Error = ex };
++        }
++    }
++
++    // ---------------- log ----------------
++
++    private void Note(string line)
++    {
++        line = $"[{DateTime.Now:HH:mm:ss}] {line}";
++        _log("Japan relay: " + line);
++        lock (_lock)
++        {
++            _attemptLines.Add(line);
++            if (_attemptLines.Count > 500) _attemptLines.RemoveAt(0);
++            try
++            {
++                Directory.CreateDirectory(_options.DataDirectory);
++                File.WriteAllLines(AttemptLogPath, _attemptLines);
++            }
++            catch
++            {
++                // Best effort.
++            }
++        }
++    }
++
++    public void Dispose()
++    {
++        _idleTimer.Dispose();
++        lock (_lock)
++        {
++            _session?.Dispose();
++            _session = null;
++        }
++    }
++}
+diff --git a/source/Relay/LocalConnectProxy.cs b/source/Relay/LocalConnectProxy.cs
+new file mode 100644
+index 0000000..6783a2d
+--- /dev/null
++++ b/source/Relay/LocalConnectProxy.cs
+@@ -0,0 +1,166 @@
++using System;
++using System.Collections.Concurrent;
++using System.IO;
++using System.Net;
++using System.Net.Sockets;
++using System.Text;
++using System.Threading;
++using System.Threading.Tasks;
++
++namespace DLsiteMetadata.Relay;
++
++/// <summary>
++///     An HTTP CONNECT proxy on 127.0.0.1 whose connections go out through a relay tunnel, so an ordinary
++///     <see cref="System.Net.Http.HttpClient" /> (keep-alive, decompression, TLS checked end to end against the real
++///     site) can use the tunnel. Only HTTPS to DLsite's hosts is let through.
++/// </summary>
++internal sealed class LocalConnectProxy : IDisposable
++{
++    private readonly RelayTunnel _tunnel;
++    private readonly Action<string> _log;
++    private readonly Func<string, Task<IPAddress>> _resolve;
++    private readonly Func<string, bool> _allowHost;
++    private readonly TcpListener _listener;
++    private readonly ConcurrentDictionary<string, Task<IPAddress>> _addresses = new();
++    private readonly CancellationTokenSource _stop = new();
++
++    public LocalConnectProxy(RelayTunnel tunnel, Action<string> log, Func<string, Task<IPAddress>> resolve = null,
++        Func<string, bool> allowHost = null)
++    {
++        _tunnel = tunnel;
++        _log = log ?? (_ => { });
++        _resolve = resolve ?? RelayDns.ResolveAsync;
++        _allowHost = allowHost ?? IsDlsiteHost;
++        _listener = new TcpListener(IPAddress.Loopback, 0);
++        _listener.Start(64);
++        Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
++        _ = AcceptLoop();
++    }
++
++    public int Port { get; }
++    public Uri Address => new($"http://127.0.0.1:{Port}/");
++
++    public static bool IsDlsiteHost(string host)
++    {
++        host = host.ToLowerInvariant();
++        return host == "dlsite.com" || host.EndsWith(".dlsite.com") || host == "dlsite.jp" || host.EndsWith(".dlsite.jp");
++    }
++
++    private async Task AcceptLoop()
++    {
++        while (!_stop.IsCancellationRequested)
++        {
++            TcpClient client;
++            try
++            {
++                client = await _listener.AcceptTcpClientAsync().ConfigureAwait(false);
++            }
++            catch
++            {
++                return;
++            }
++
++            _ = Task.Run(() => Serve(client));
++        }
++    }
++
++    private async Task Serve(TcpClient client)
++    {
++        using (client)
++        {
++            client.NoDelay = true;
++            var local = client.GetStream();
++            string host;
++            int port;
++            try
++            {
++                var head = await ReadHead(local).ConfigureAwait(false);
++                var line = head.Split(new[] { "\r\n" }, StringSplitOptions.None)[0].Split(' ');
++                if (line.Length < 2 || line[0] != "CONNECT") throw new InvalidDataException("Only CONNECT is supported");
++                var colon = line[1].LastIndexOf(':');
++                host = colon > 0 ? line[1].Substring(0, colon) : line[1];
++                port = colon > 0 ? int.Parse(line[1].Substring(colon + 1)) : 443;
++                if (port != 443 || !_allowHost(host)) throw new InvalidDataException($"Not allowed: {line[1]}");
++            }
++            catch (Exception ex)
++            {
++                await Reply(local, "403 Forbidden").ConfigureAwait(false);
++                _log($"proxy refused a request: {ex.Message}");
++                return;
++            }
++
++            Stream remote;
++            try
++            {
++                var ip = await _addresses.GetOrAdd(host, _resolve).ConfigureAwait(false);
++                remote = await _tunnel.OpenStreamAsync(ip, port, _stop.Token).ConfigureAwait(false);
++            }
++            catch (Exception ex)
++            {
++                _addresses.TryRemove(host, out _);
++                _log($"connect to {host} through the relay failed: {ex.Message}");
++                await Reply(local, "502 Bad Gateway").ConfigureAwait(false);
++                return;
++            }
++
++            using (remote)
++            {
++                await Reply(local, "200 Connection established").ConfigureAwait(false);
++                var up = Pump(local, remote);
++                var down = Pump(remote, local);
++                await Task.WhenAny(up, down).ConfigureAwait(false);
++            }
++        }
++    }
++
++    private static async Task Pump(Stream from, Stream to)
++    {
++        var buf = new byte[65536];
++        try
++        {
++            int n;
++            while ((n = await from.ReadAsync(buf, 0, buf.Length).ConfigureAwait(false)) > 0)
++                await to.WriteAsync(buf, 0, n).ConfigureAwait(false);
++        }
++        catch
++        {
++            // Either side closing ends both.
++        }
++    }
++
++    private static async Task<string> ReadHead(Stream s)
++    {
++        var bytes = new MemoryStream();
++        var one = new byte[1];
++        while (bytes.Length < 8192)
++        {
++            if (await s.ReadAsync(one, 0, 1).ConfigureAwait(false) <= 0) throw new IOException("Client went away");
++            bytes.WriteByte(one[0]);
++            var b = bytes.GetBuffer();
++            var l = (int)bytes.Length;
++            if (l >= 4 && b[l - 4] == '\r' && b[l - 3] == '\n' && b[l - 2] == '\r' && b[l - 1] == '\n')
++                return Encoding.ASCII.GetString(b, 0, l);
++        }
++
++        throw new InvalidDataException("Request head too long");
++    }
++
++    private static async Task Reply(Stream s, string status)
++    {
++        try
++        {
++            var bytes = Encoding.ASCII.GetBytes($"HTTP/1.1 {status}\r\n\r\n");
++            await s.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
++        }
++        catch
++        {
++            // Client gone.
++        }
++    }
++
++    public void Dispose()
++    {
++        _stop.Cancel();
++        try { _listener.Stop(); } catch { /* ignore */ }
++    }
++}
+diff --git a/source/Relay/OpenVpnClient.cs b/source/Relay/OpenVpnClient.cs
+new file mode 100644
+index 0000000..958da3d
+--- /dev/null
++++ b/source/Relay/OpenVpnClient.cs
+@@ -0,0 +1,730 @@
++using System;
++using System.Collections.Concurrent;
++using System.Collections.Generic;
++using System.Diagnostics;
++using System.IO;
++using System.Linq;
++using System.Net.Security;
++using System.Net.Sockets;
++using System.Security.Authentication;
++using System.Text;
++using System.Text.RegularExpressions;
++using System.Threading;
++using System.Threading.Tasks;
++
++namespace DLsiteMetadata.Relay;
++
++/// <summary>The parts of a VPN Gate .ovpn file the built-in client uses.</summary>
++internal sealed class OpenVpnConfig
++{
++    public readonly List<(string Host, int Port, string Proto)> Remotes = [];
++    public string Auth = "SHA1";
++    public string Cipher = "AES-128-CBC";
++    public string Dev = "tun";
++    public string Proto = "udp";
++    public string Unsupported;
++
++    public static OpenVpnConfig Parse(string text)
++    {
++        var cfg = new OpenVpnConfig();
++        var inline = Regex.Matches(text ?? string.Empty, @"<(ca|cert|key|tls-auth|tls-crypt|tls-crypt-v2)>[\s\S]*?</\1>",
++            RegexOptions.IgnoreCase);
++        var plain = text ?? string.Empty;
++        foreach (Match m in inline)
++        {
++            var tag = m.Groups[1].Value.ToLowerInvariant();
++            if (tag.StartsWith("tls-")) cfg.Unsupported = "tls-auth/tls-crypt";
++            plain = plain.Replace(m.Value, string.Empty);
++        }
++
++        int? defaultPort = null;
++        foreach (var raw in plain.Split('\n'))
++        {
++            var line = raw.Trim();
++            if (line.Length == 0 || line[0] == '#' || line[0] == ';') continue;
++            var parts = Regex.Split(line, @"\s+");
++            var args = parts.Skip(1).ToArray();
++            switch (parts[0].ToLowerInvariant())
++            {
++                case "remote" when args.Length > 0:
++                    cfg.Remotes.Add((args[0], args.Length > 1 && int.TryParse(args[1], out var p) ? p : 0,
++                        args.Length > 2 ? args[2] : null));
++                    break;
++                case "proto" when args.Length > 0:
++                    cfg.Proto = args[0].ToLowerInvariant().StartsWith("tcp") ? "tcp" : "udp";
++                    break;
++                case "port" when args.Length > 0 && int.TryParse(args[0], out var port):
++                    defaultPort = port;
++                    break;
++                case "cipher" when args.Length > 0:
++                    cfg.Cipher = args[0].ToUpperInvariant();
++                    break;
++                case "auth" when args.Length > 0:
++                    cfg.Auth = args[0].ToUpperInvariant();
++                    break;
++                case "dev" when args.Length > 0:
++                    cfg.Dev = args[0].ToLowerInvariant();
++                    break;
++                case "tls-auth":
++                case "tls-crypt":
++                case "tls-crypt-v2":
++                    cfg.Unsupported = parts[0];
++                    break;
++            }
++        }
++
++        for (var i = 0; i < cfg.Remotes.Count; i++)
++        {
++            var (host, port, proto) = cfg.Remotes[i];
++            if (port == 0) port = defaultPort ?? 1194;
++            proto = proto == null ? cfg.Proto : proto.ToLowerInvariant().StartsWith("tcp") ? "tcp" : "udp";
++            cfg.Remotes[i] = (host, port, proto);
++        }
++
++        return cfg;
++    }
++}
++
++/// <summary>
++///     Minimal userspace OpenVPN client for VPN Gate (SoftEther) relays. No network adapter, no admin rights:
++///     its only real connection is one UDP or TCP socket to the relay, routed like any other traffic (so it goes
++///     through Mullvad or any other VPN when one is on). Decrypted IP packets go to <see cref="IpPacketReceived" />.
++/// </summary>
++/// <remarks>
++///     Supported: tls-client, dev tun, proto tcp/udp, key-method 2 without tls-auth, CBC ciphers + HMAC (VPN Gate
++///     configs use AES-128-CBC / SHA1), no compression. SoftEther quirks handled: one-byte ACK ids, control packets
++///     dropped when they arrive out of order (UDP sends one at a time), PUSH_REQUEST ignored until its session is up.
++/// </remarks>
++internal sealed class OpenVpnClient : IDisposable
++{
++    private const int TlsChunk = 1000;
++    private static readonly Stopwatch Clock = Stopwatch.StartNew();
++
++    private readonly OpenVpnConfig _cfg;
++    private readonly string _host;
++    private readonly int _port;
++    private readonly Action<string> _log;
++    private readonly string _username, _password;
++    private readonly object _lock = new();
++    private readonly byte[] _sid = OpenVpnProtocol.RandomBytes(8);
++    private readonly Queue<(byte Opcode, byte[] Payload)> _sendQueue = new();
++    private readonly SortedDictionary<uint, (byte[] Packet, long At)> _unacked = new();
++    private readonly List<uint> _toAck = [];
++    private readonly Dictionary<uint, OpenVpnProtocol.ControlPacket> _outOfOrder = new();
++    private readonly List<Timer> _timers = [];
++    private readonly TaskCompletionSource<string> _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
++    private readonly SemaphoreSlim _tlsWrite = new(1, 1);
++    private readonly object _sendLock = new();
++
++    private byte[] _remoteSid;
++    private uint _nextId, _expected;
++    private Socket _udp;
++    private TcpClient _tcp;
++    private NetworkStream _tcpStream;
++    private ControlStream _controlStream;
++    private SslStream _tls;
++    private OpenVpnDataChannel _data;
++    private byte[] _preMaster, _random1, _random2;
++    private readonly List<string> _pushReply = [];
++    private volatile bool _pushed;
++    private volatile bool _closed;
++    private volatile string _state = "idle";
++
++    public OpenVpnClient(OpenVpnConfig cfg, Action<string> log, string username = "vpn", string password = "vpn")
++    {
++        if (cfg.Unsupported != null)
++            throw new NotSupportedException($"Relay config needs {cfg.Unsupported}, which the built-in client does not support");
++        if (cfg.Dev != "tun") throw new NotSupportedException("Only dev tun relays are supported");
++        if (OpenVpnDataChannel.CipherKeyLength(cfg.Cipher) == 0) throw new NotSupportedException($"Unsupported cipher {cfg.Cipher}");
++        if (OpenVpnDataChannel.DigestLength(cfg.Auth) == 0) throw new NotSupportedException($"Unsupported auth {cfg.Auth}");
++        if (cfg.Remotes.Count == 0) throw new InvalidDataException("Relay config has no remote");
++        _cfg = cfg;
++        (_host, _port, Proto) = cfg.Remotes[0];
++        _log = log ?? (_ => { });
++        _username = username;
++        _password = password;
++    }
++
++    public string Proto { get; }
++    public bool IsClosed => _closed;
++    public string DownReason { get; private set; }
++    public string TunnelIp { get; private set; }
++
++    /// <summary>Raised on the receive thread with each decrypted IPv4 packet.</summary>
++    public event Action<byte[]> IpPacketReceived;
++
++    public event Action Closed;
++
++    /// <summary>Completes with the tunnel address once the relay has pushed one.</summary>
++    public async Task<string> ConnectAsync(TimeSpan timeout, CancellationToken cancel)
++    {
++        using var timeoutCts = new CancellationTokenSource(timeout);
++        using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, cancel);
++        using var _ = linked.Token.Register(() =>
++        {
++            var reason = cancel.IsCancellationRequested
++                ? "Stopped: another relay answered first"
++                : $"Relay did not finish the handshake within {timeout.TotalSeconds:0} s (stuck at: {_state})";
++            Fail(new IOException(reason));
++        });
++
++        try
++        {
++            await OpenTransportAsync().ConfigureAwait(false);
++        }
++        catch (Exception ex)
++        {
++            Fail(ex is SocketException se ? new IOException($"Could not reach the relay: {se.Message}", se) : ex);
++        }
++
++        return await _ready.Task.ConfigureAwait(false);
++    }
++
++    private void Fail(Exception ex)
++    {
++        // Before the handshake is done this is the reason ConnectAsync reports; afterwards the tunnel goes down.
++        _ready.TrySetException(ex);
++        Close(ex.Message);
++    }
++
++    private static long Now => Clock.ElapsedMilliseconds;
++
++    // ---------------- transport ----------------
++
++    private async Task OpenTransportAsync()
++    {
++        _state = $"connecting to {_host}:{_port}/{Proto}";
++        if (Proto == "tcp")
++        {
++            _tcp = new TcpClient { NoDelay = true };
++            await _tcp.ConnectAsync(_host, _port).ConfigureAwait(false);
++            if (_closed) return;
++            _tcpStream = _tcp.GetStream();
++            _ = Task.Run(TcpReceiveLoop);
++        }
++        else
++        {
++            var address = await RelayDns.ResolveAsync(_host).ConfigureAwait(false);
++            _udp = new Socket(address.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
++            _udp.Connect(address, _port);
++            _ = Task.Run(UdpReceiveLoop);
++            // UDP: resend the oldest unacknowledged control packet.
++            AddTimer(_ =>
++            {
++                byte[] resend = null;
++                lock (_lock)
++                {
++                    if (_unacked.Count > 0)
++                    {
++                        var first = _unacked.First();
++                        if (Now - first.Value.At > 1000)
++                        {
++                            _unacked[first.Key] = (first.Value.Packet, Now);
++                            resend = first.Value.Packet;
++                        }
++                    }
++                }
++
++                if (resend != null) RawSend(resend);
++            }, 250);
++        }
++
++        Start();
++    }
++
++    private void AddTimer(TimerCallback callback, int periodMs)
++    {
++        lock (_timers)
++        {
++            if (_closed) return;
++            _timers.Add(new Timer(callback, null, periodMs, periodMs));
++        }
++    }
++
++    private void UdpReceiveLoop()
++    {
++        var buf = new byte[65536];
++        try
++        {
++            while (!_closed)
++            {
++                var n = _udp.Receive(buf);
++                if (n > 0) OnPacket(buf, n);
++            }
++        }
++        catch (Exception ex)
++        {
++            if (!_closed)
++                Fail(ex is SocketException { SocketErrorCode: SocketError.ConnectionReset }
++                    ? new IOException("The relay refused the connection (nothing listens on its port)")
++                    : new IOException($"Relay connection failed: {ex.Message}", ex));
++        }
++    }
++
++    private void TcpReceiveLoop()
++    {
++        var buf = new byte[65536];
++        var frame = new byte[65538];
++        var have = 0;
++        try
++        {
++            while (!_closed)
++            {
++                var n = _tcpStream.Read(buf, 0, buf.Length);
++                if (n <= 0) throw new IOException("Relay closed the connection");
++                var o = 0;
++                while (o < n)
++                {
++                    var take = Math.Min(n - o, frame.Length - have);
++                    Buffer.BlockCopy(buf, o, frame, have, take);
++                    have += take;
++                    o += take;
++                    while (have >= 2)
++                    {
++                        var len = (frame[0] << 8) | frame[1];
++                        if (have < 2 + len) break;
++                        var packet = OpenVpnProtocol.Slice(frame, 2, len);
++                        Buffer.BlockCopy(frame, 2 + len, frame, 0, have - 2 - len);
++                        have -= 2 + len;
++                        OnPacket(packet, packet.Length);
++                    }
++                }
++            }
++        }
++        catch (Exception ex)
++        {
++            if (!_closed) Fail(ex is IOException ? ex : new IOException($"Relay connection failed: {ex.Message}", ex));
++        }
++    }
++
++    private void RawSend(byte[] packet)
++    {
++        if (_closed) return;
++        try
++        {
++            if (Proto == "tcp")
++            {
++                var framed = new byte[packet.Length + 2];
++                framed[0] = (byte)(packet.Length >> 8);
++                framed[1] = (byte)packet.Length;
++                Buffer.BlockCopy(packet, 0, framed, 2, packet.Length);
++                lock (_sendLock) _tcpStream.Write(framed, 0, framed.Length);
++            }
++            else
++            {
++                _udp.Send(packet);
++            }
++        }
++        catch (Exception ex)
++        {
++            if (!_closed) Fail(new IOException($"Sending to the relay failed: {ex.Message}", ex));
++        }
++    }
++
++    private void Start()
++    {
++        _state = "reset";
++        SendControl(OpenVpnProtocol.OpHardResetClientV2, null);
++    }
++
++    // ---------------- control channel ----------------
++
++    private void SendControl(byte opcode, byte[] payload)
++    {
++        lock (_lock) _sendQueue.Enqueue((opcode, payload));
++        PumpControl();
++    }
++
++    private void PumpControl()
++    {
++        var packets = new List<byte[]>();
++        lock (_lock)
++        {
++            // SoftEther drops control packets that arrive out of order, so on UDP send one at a time.
++            var window = Proto == "udp" ? 1 : 64;
++            while (_sendQueue.Count > 0 && _unacked.Count < window)
++            {
++                var (opcode, payload) = _sendQueue.Dequeue();
++                var id = _nextId++;
++                var acks = TakeAcks();
++                var packet = OpenVpnProtocol.BuildControl(opcode, _sid, acks, _remoteSid, id, payload, 0,
++                    payload?.Length ?? 0);
++                _unacked[id] = (packet, Now);
++                packets.Add(packet);
++            }
++        }
++
++        foreach (var p in packets) RawSend(p);
++    }
++
++    private List<uint> TakeAcks()
++    {
++        if (_remoteSid == null) return [];
++        var n = Math.Min(OpenVpnProtocol.MaxAcks, _toAck.Count);
++        var acks = _toAck.GetRange(0, n);
++        _toAck.RemoveRange(0, n);
++        return acks;
++    }
++
++    private void FlushAcks()
++    {
++        var packets = new List<byte[]>();
++        lock (_lock)
++        {
++            while (_toAck.Count > 0 && _remoteSid != null)
++                packets.Add(OpenVpnProtocol.BuildControl(OpenVpnProtocol.OpAckV1, _sid, TakeAcks(), _remoteSid, 0,
++                    null));
++        }
++
++        foreach (var p in packets) RawSend(p);
++    }
++
++    private void OnPacket(byte[] buf, int length)
++    {
++        if (_closed || length < 1) return;
++        try
++        {
++            HandlePacket(buf, length);
++        }
++        catch (Exception ex)
++        {
++            Fail(ex);
++        }
++    }
++
++    private void HandlePacket(byte[] buf, int length)
++    {
++        var opcode = (byte)((buf[0] >> 3) & 0x1f);
++        if (opcode is OpenVpnProtocol.OpDataV1 or OpenVpnProtocol.OpDataV2)
++        {
++            var data = _data;
++            if (data == null) return;
++            var payload = data.Decrypt(buf, opcode == OpenVpnProtocol.OpDataV2 ? 4 : 1, length);
++            if (payload == null) return;
++            if (payload.Length == OpenVpnProtocol.Ping.Length &&
++                OpenVpnProtocol.BytesEqual(payload, 0, OpenVpnProtocol.Ping, 0, payload.Length)) return;
++            IpPacketReceived?.Invoke(payload);
++            return;
++        }
++
++        var p = OpenVpnProtocol.ParseControl(buf, length);
++        if (p == null) return;
++        var deliver = new List<OpenVpnProtocol.ControlPacket>();
++        lock (_lock)
++        {
++            if (p.Opcode == OpenVpnProtocol.OpHardResetServerV2 && _remoteSid == null) _remoteSid = p.SessionId;
++            if (_remoteSid == null || !OpenVpnProtocol.BytesEqual(p.SessionId, 0, _remoteSid, 0, 8)) return;
++            // SoftEther writes ACK ids as a single byte, so also match on the low byte.
++            foreach (var ack in p.Acks)
++            foreach (var id in _unacked.Keys.ToList())
++                if (id == ack || (id & 0xff) == ack)
++                    _unacked.Remove(id);
++
++            if (p.Opcode != OpenVpnProtocol.OpAckV1)
++            {
++                _toAck.Add(p.PacketId);
++                if (p.PacketId == _expected)
++                {
++                    deliver.Add(p);
++                    _expected++;
++                    while (_outOfOrder.TryGetValue(_expected, out var q))
++                    {
++                        _outOfOrder.Remove(_expected);
++                        deliver.Add(q);
++                        _expected++;
++                    }
++                }
++                else if (p.PacketId > _expected)
++                {
++                    _outOfOrder[p.PacketId] = p;
++                }
++            }
++        }
++
++        foreach (var d in deliver) Deliver(d);
++        if (p.Opcode != OpenVpnProtocol.OpAckV1) FlushAcks();
++        PumpControl();
++    }
++
++    private void Deliver(OpenVpnProtocol.ControlPacket p)
++    {
++        if (p.Opcode == OpenVpnProtocol.OpHardResetServerV2)
++        {
++            if (_controlStream != null) return;
++            _controlStream = new ControlStream(chunk => SendControl(OpenVpnProtocol.OpControlV1, chunk), TlsChunk);
++            _ = Task.Run(RunTlsAsync);
++            return;
++        }
++
++        if (p.Opcode == OpenVpnProtocol.OpControlV1 && p.Payload.Length > 0) _controlStream?.Push(p.Payload);
++    }
++
++    // ---------------- TLS + key exchange ----------------
++
++    private async Task RunTlsAsync()
++    {
++        _state = "TLS handshake";
++        // The relay's certificate is not checked (VPN Gate relays use self-signed ones): what matters is the HTTPS
++        // inside the tunnel, which is verified end to end against DLsite's real certificate.
++        _tls = new SslStream(_controlStream, false, (_, _, _, _) => true);
++        try
++        {
++            await _tls.AuthenticateAsClientAsync("vpngate", null,
++                SslProtocols.Tls12 | SslProtocols.Tls11 | SslProtocols.Tls, false).ConfigureAwait(false);
++        }
++        catch (Exception ex)
++        {
++            if (!_closed) Fail(new IOException($"TLS with the relay failed: {ex.Message}", ex));
++            return;
++        }
++
++        try
++        {
++            await SendKeysAsync().ConfigureAwait(false);
++            await ReadControlMessagesAsync().ConfigureAwait(false);
++        }
++        catch (Exception ex)
++        {
++            if (!_closed) Fail(ex is IOException ? ex : new IOException($"Relay key exchange failed: {ex.Message}", ex));
++        }
++    }
++
++    private async Task WriteTlsAsync(byte[] bytes)
++    {
++        await _tlsWrite.WaitAsync().ConfigureAwait(false);
++        try
++        {
++            await _tls.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
++            await _tls.FlushAsync().ConfigureAwait(false);
++        }
++        finally
++        {
++            _tlsWrite.Release();
++        }
++    }
++
++    private Task SendKeysAsync()
++    {
++        _state = "key exchange";
++        _preMaster = OpenVpnProtocol.RandomBytes(48);
++        _random1 = OpenVpnProtocol.RandomBytes(32);
++        _random2 = OpenVpnProtocol.RandomBytes(32);
++        var keyBits = OpenVpnDataChannel.CipherKeyLength(_cfg.Cipher) * 8;
++        var options =
++            $"V4,dev-type tun,link-mtu {(Proto == "tcp" ? 1543 : 1541)},tun-mtu 1500,proto {(Proto == "tcp" ? "TCPv4_CLIENT" : "UDPv4")}," +
++            $"cipher {_cfg.Cipher},auth {_cfg.Auth},keysize {keyBits},key-method 2,tls-client";
++        return WriteTlsAsync(OpenVpnProtocol.BuildKeyMethod2(_preMaster, _random1, _random2, options, _username,
++            _password, "IV_VER=2.4.12\nIV_PLAT=win\n"));
++    }
++
++    private async Task ReadControlMessagesAsync()
++    {
++        var buf = new byte[16384];
++        var pending = new MemoryStream();
++        while (!_closed)
++        {
++            var n = await _tls.ReadAsync(buf, 0, buf.Length).ConfigureAwait(false);
++            if (n <= 0) throw new IOException("Relay closed the control channel");
++            pending.Write(buf, 0, n);
++            var bytes = pending.ToArray();
++            var o = 0;
++            if (_data == null)
++            {
++                var server = OpenVpnProtocol.ParseKeyMethod2(bytes, bytes.Length, false);
++                if (server == null) continue;
++                o = server.Length;
++                var cipher = Regex.Match(server.Options ?? "", "cipher ([^,]+)").Groups[1].Value;
++                var auth = Regex.Match(server.Options ?? "", "auth ([^,]+)").Groups[1].Value;
++                if (string.IsNullOrEmpty(cipher)) cipher = _cfg.Cipher;
++                if (string.IsNullOrEmpty(auth)) auth = _cfg.Auth;
++                var keys = OpenVpnProtocol.DeriveKeys(_preMaster, _random1, server.Random1, _random2, server.Random2,
++                    _sid, _remoteSid);
++                _data = new OpenVpnDataChannel(keys, cipher, auth, true);
++                _log($"relay options: {server.Options}");
++                _state = "waiting for PUSH_REPLY";
++                // SoftEther answers only once its session is up and ignores earlier requests: ask every second.
++                var push = Encoding.ASCII.GetBytes("PUSH_REQUEST\0");
++                _ = WriteTlsAsync(push);
++                AddTimer(_ =>
++                {
++                    if (!_pushed && !_closed) _ = WriteTlsAsync(push).ContinueWith(t => _ = t.Exception);
++                }, 1000);
++            }
++
++            // Control messages are NUL-terminated strings.
++            int nul;
++            while ((nul = Array.IndexOf(bytes, (byte)0, o)) >= 0)
++            {
++                var msg = Encoding.UTF8.GetString(bytes, o, nul - o);
++                o = nul + 1;
++                OnControlMessage(msg);
++            }
++
++            pending = new MemoryStream();
++            pending.Write(bytes, o, bytes.Length - o);
++        }
++    }
++
++    private void OnControlMessage(string msg)
++    {
++        if (msg.StartsWith("AUTH_FAILED"))
++        {
++            Fail(new IOException($"Relay refused the login: {msg}"));
++            return;
++        }
++
++        if (!msg.StartsWith("PUSH_REPLY") || _pushed) return;
++        var opts = msg.Split(',').Skip(1).ToList();
++        _pushReply.AddRange(opts);
++        if (opts.Any(o => o.Trim() == "push-continuation 2")) return;
++        _pushed = true;
++        string ip = null;
++        var ping = 10;
++        foreach (var o in _pushReply)
++        {
++            var parts = Regex.Split(o.Trim(), @"\s+");
++            if (parts[0] == "ifconfig" && parts.Length > 1) ip = parts[1];
++            if (parts[0] == "ping" && parts.Length > 1 && int.TryParse(parts[1], out var p)) ping = Math.Max(2, p);
++        }
++
++        _log($"relay pushed: {string.Join(",", _pushReply)}");
++        if (ip == null)
++        {
++            Fail(new IOException("Relay sent no address"));
++            return;
++        }
++
++        _state = "connected";
++        TunnelIp = ip;
++        AddTimer(_ => SendIp(OpenVpnProtocol.Ping, 0, OpenVpnProtocol.Ping.Length), ping * 1000);
++        _ready.TrySetResult(ip);
++    }
++
++    // ---------------- data channel ----------------
++
++    public void SendIp(byte[] packet, int offset, int count)
++    {
++        var data = _data;
++        if (data == null || _closed) return;
++        RawSend(data.Encrypt(packet, offset, count));
++    }
++
++    public void Close(string reason = null)
++    {
++        if (_closed) return;
++        _closed = true;
++        DownReason ??= reason;
++        lock (_timers)
++        {
++            foreach (var t in _timers) t.Dispose();
++            _timers.Clear();
++        }
++
++        _controlStream?.Complete();
++        try { _tls?.Dispose(); } catch { /* ignore */ }
++        try { _udp?.Dispose(); } catch { /* ignore */ }
++        try { _tcp?.Close(); } catch { /* ignore */ }
++        _ready.TrySetException(new IOException(reason ?? "Relay connection closed"));
++        try { Closed?.Invoke(); } catch { /* ignore */ }
++    }
++
++    public void Dispose()
++    {
++        Close("closed");
++    }
++
++    /// <summary>The TLS session's transport: writes become P_CONTROL_V1 packets, reads come from received ones.</summary>
++    private sealed class ControlStream : Stream
++    {
++        private readonly Action<byte[]> _send;
++        private readonly int _chunk;
++        private readonly BlockingCollection<byte[]> _incoming = new();
++        private byte[] _current;
++        private int _currentOffset;
++
++        public ControlStream(Action<byte[]> send, int chunk)
++        {
++            _send = send;
++            _chunk = chunk;
++        }
++
++        public override bool CanRead => true;
++        public override bool CanSeek => false;
++        public override bool CanWrite => true;
++        public override long Length => throw new NotSupportedException();
++        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
++
++        public void Push(byte[] payload)
++        {
++            try { _incoming.Add(payload); } catch (InvalidOperationException) { /* completed */ }
++        }
++
++        public void Complete()
++        {
++            _incoming.CompleteAdding();
++        }
++
++        public override int Read(byte[] buffer, int offset, int count)
++        {
++            if (_current == null || _currentOffset >= _current.Length)
++            {
++                try
++                {
++                    _current = _incoming.Take();
++                }
++                catch (InvalidOperationException)
++                {
++                    return 0;
++                }
++
++                _currentOffset = 0;
++            }
++
++            var n = Math.Min(count, _current.Length - _currentOffset);
++            Buffer.BlockCopy(_current, _currentOffset, buffer, offset, n);
++            _currentOffset += n;
++            return n;
++        }
++
++        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
++        {
++            return Task.Run(() => Read(buffer, offset, count), cancellationToken);
++        }
++
++        public override IAsyncResult BeginRead(byte[] buffer, int offset, int count, AsyncCallback callback, object state)
++        {
++            return Apm.Begin(ReadAsync(buffer, offset, count, CancellationToken.None), callback, state);
++        }
++
++        public override int EndRead(IAsyncResult asyncResult)
++        {
++            return Apm.End<int>(asyncResult);
++        }
++
++        public override void Write(byte[] buffer, int offset, int count)
++        {
++            for (var o = 0; o < count; o += _chunk)
++                _send(OpenVpnProtocol.Slice(buffer, offset + o, Math.Min(_chunk, count - o)));
++        }
++
++        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
++        {
++            Write(buffer, offset, count);
++            return Task.CompletedTask;
++        }
++
++        public override IAsyncResult BeginWrite(byte[] buffer, int offset, int count, AsyncCallback callback, object state)
++        {
++            return Apm.Begin(WriteAsync(buffer, offset, count, CancellationToken.None), callback, state);
++        }
++
++        public override void EndWrite(IAsyncResult asyncResult)
++        {
++            Apm.End(asyncResult);
++        }
++
++        public override void Flush() { }
++        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
++        public override void SetLength(long value) => throw new NotSupportedException();
++    }
++}
+diff --git a/source/Relay/OpenVpnProtocol.cs b/source/Relay/OpenVpnProtocol.cs
+new file mode 100644
+index 0000000..c100fd1
+--- /dev/null
++++ b/source/Relay/OpenVpnProtocol.cs
+@@ -0,0 +1,402 @@
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Security.Cryptography;
++using System.Text;
++
++namespace DLsiteMetadata.Relay;
++
++/// <summary>
++///     OpenVPN 2 wire format, as SoftEther's <c>Proto_OpenVPN.c</c> (what every VPN Gate relay runs) speaks it:
++///     control packets, the TLS 1.0 PRF used by key-method 2, and the CBC + HMAC data channel.
++/// </summary>
++internal static class OpenVpnProtocol
++{
++    public const byte OpControlV1 = 4;
++    public const byte OpAckV1 = 5;
++    public const byte OpDataV1 = 6;
++    public const byte OpHardResetClientV2 = 7;
++    public const byte OpHardResetServerV2 = 8;
++    public const byte OpDataV2 = 9;
++
++    public const int MaxAcks = 4;
++
++    /// <summary>OpenVPN's keepalive ping, sent inside the data channel.</summary>
++    public static readonly byte[] Ping =
++        [0x2a, 0x18, 0x7b, 0xf3, 0x64, 0x1e, 0xb4, 0xcb, 0x07, 0xed, 0x2d, 0x0a, 0x98, 0x1f, 0xc7, 0x48];
++
++    private static readonly RandomNumberGenerator Rng = RandomNumberGenerator.Create();
++
++    public static byte[] RandomBytes(int count)
++    {
++        var bytes = new byte[count];
++        lock (Rng) Rng.GetBytes(bytes);
++        return bytes;
++    }
++
++    public static byte[] BuildControl(byte opcode, byte[] sessionId, IList<uint> acks, byte[] remoteSessionId,
++        uint packetId, byte[] payload, int payloadOffset = 0, int payloadCount = 0)
++    {
++        var ms = new MemoryStream(32 + payloadCount);
++        ms.WriteByte((byte)((opcode << 3) & 0xf8));
++        ms.Write(sessionId, 0, 8);
++        ms.WriteByte((byte)acks.Count);
++        if (acks.Count > 0)
++        {
++            foreach (var ack in acks) WriteUInt32(ms, ack);
++            ms.Write(remoteSessionId, 0, 8);
++        }
++
++        if (opcode != OpAckV1)
++        {
++            WriteUInt32(ms, packetId);
++            if (payload != null && payloadCount > 0) ms.Write(payload, payloadOffset, payloadCount);
++        }
++
++        return ms.ToArray();
++    }
++
++    public sealed class ControlPacket
++    {
++        public byte Opcode;
++        public byte[] SessionId;
++        public List<uint> Acks = [];
++        public byte[] RemoteSessionId;
++        public uint PacketId;
++        public byte[] Payload = [];
++    }
++
++    /// <returns><c>null</c> for packets too short to be control packets.</returns>
++    public static ControlPacket ParseControl(byte[] buf, int length)
++    {
++        var p = new ControlPacket { Opcode = (byte)((buf[0] >> 3) & 0x1f) };
++        var o = 1;
++        if (length < o + 9) return null;
++        p.SessionId = Slice(buf, o, 8);
++        o += 8;
++        int n = buf[o++];
++        if (n > 0)
++        {
++            if (length < o + n * 4 + 8) return null;
++            for (var i = 0; i < n; i++, o += 4) p.Acks.Add(ReadUInt32(buf, o));
++            p.RemoteSessionId = Slice(buf, o, 8);
++            o += 8;
++        }
++
++        if (p.Opcode == OpAckV1) return p;
++        if (length < o + 4) return null;
++        p.PacketId = ReadUInt32(buf, o);
++        o += 4;
++        p.Payload = Slice(buf, o, length - o);
++        return p;
++    }
++
++    // ---------------- key-method 2 ----------------
++
++    private static byte[] PHash(HMAC hmac, byte[] seed, int length)
++    {
++        var output = new byte[length];
++        var a = seed;
++        var size = 0;
++        while (size < length)
++        {
++            a = hmac.ComputeHash(a);
++            var chunk = hmac.ComputeHash(Concat(a, seed));
++            var take = Math.Min(chunk.Length, length - size);
++            Buffer.BlockCopy(chunk, 0, output, size, take);
++            size += take;
++        }
++
++        return output;
++    }
++
++    /// <summary>TLS 1.0 PRF (P_MD5 xor P_SHA1), which OpenVPN's key-method 2 uses without EKM.</summary>
++    public static byte[] Prf(byte[] secret, string label, byte[] seed, int length)
++    {
++        var half = (secret.Length + 1) / 2;
++        var s1 = Slice(secret, 0, half);
++        var s2 = Slice(secret, secret.Length - half, half);
++        var full = Concat(Encoding.ASCII.GetBytes(label), seed);
++        byte[] md5, sha;
++        using (var h = new HMACMD5(s1)) md5 = PHash(h, full, length);
++        using (var h = new HMACSHA1(s2)) sha = PHash(h, full, length);
++        var output = new byte[length];
++        for (var i = 0; i < length; i++) output[i] = (byte)(md5[i] ^ sha[i]);
++        return output;
++    }
++
++    /// <summary>256-byte key block: [0..127] client to server (cipher key at 0, HMAC key at 64), [128..255] server to client.</summary>
++    public static byte[] DeriveKeys(byte[] preMaster, byte[] clientRandom1, byte[] serverRandom1, byte[] clientRandom2,
++        byte[] serverRandom2, byte[] clientSessionId, byte[] serverSessionId)
++    {
++        var master = Prf(preMaster, "OpenVPN master secret", Concat(clientRandom1, serverRandom1), 48);
++        return Prf(master, "OpenVPN key expansion",
++            Concat(clientRandom2, serverRandom2, clientSessionId, serverSessionId), 256);
++    }
++
++    private static void WriteString(Stream s, string value)
++    {
++        if (string.IsNullOrEmpty(value))
++        {
++            s.WriteByte(0);
++            s.WriteByte(0);
++            return;
++        }
++
++        var bytes = Encoding.UTF8.GetBytes(value);
++        var len = bytes.Length + 1;
++        s.WriteByte((byte)(len >> 8));
++        s.WriteByte((byte)len);
++        s.Write(bytes, 0, bytes.Length);
++        s.WriteByte(0);
++    }
++
++    public static byte[] BuildKeyMethod2(byte[] preMaster, byte[] random1, byte[] random2, string options,
++        string username, string password, string peerInfo)
++    {
++        var ms = new MemoryStream();
++        ms.Write(new byte[4], 0, 4);
++        ms.WriteByte(2);
++        if (preMaster != null) ms.Write(preMaster, 0, preMaster.Length);
++        ms.Write(random1, 0, 32);
++        ms.Write(random2, 0, 32);
++        WriteString(ms, options);
++        WriteString(ms, username);
++        WriteString(ms, password);
++        WriteString(ms, peerInfo);
++        return ms.ToArray();
++    }
++
++    public sealed class KeyMethod2
++    {
++        public byte[] PreMaster;
++        public byte[] Random1;
++        public byte[] Random2;
++        public string Options;
++        public string Username;
++        public string Password;
++        public int Length;
++    }
++
++    /// <summary>Parses the server's (or, with <paramref name="withPreMaster" />, a client's) key-method-2 message.</summary>
++    /// <returns><c>null</c> while incomplete.</returns>
++    public static KeyMethod2 ParseKeyMethod2(byte[] buf, int length, bool withPreMaster)
++    {
++        if (length < 5) return null;
++        if (buf[4] != 2) throw new InvalidDataException("Relay uses an unsupported key method");
++        var o = 5;
++        var need = (withPreMaster ? 48 : 0) + 64;
++        if (length < o + need) return null;
++        var km = new KeyMethod2();
++        if (withPreMaster)
++        {
++            km.PreMaster = Slice(buf, o, 48);
++            o += 48;
++        }
++
++        km.Random1 = Slice(buf, o, 32);
++        km.Random2 = Slice(buf, o + 32, 32);
++        o += 64;
++        var fields = new string[3];
++        for (var i = 0; i < 3; i++)
++            if (!TryReadString(buf, length, ref o, out fields[i]))
++                return null;
++        km.Options = fields[0];
++        km.Username = fields[1];
++        km.Password = fields[2];
++        // Optional peer info.
++        var p = o;
++        if (TryReadString(buf, length, ref p, out _)) o = p;
++        km.Length = o;
++        return km;
++    }
++
++    private static bool TryReadString(byte[] buf, int length, ref int o, out string value)
++    {
++        value = null;
++        if (length < o + 2) return false;
++        var len = (buf[o] << 8) | buf[o + 1];
++        if (len == 0)
++        {
++            value = string.Empty;
++            o += 2;
++            return true;
++        }
++
++        if (length < o + 2 + len) return false;
++        value = Encoding.UTF8.GetString(buf, o + 2, len - 1);
++        o += 2 + len;
++        return true;
++    }
++
++    // ---------------- helpers ----------------
++
++    public static uint ReadUInt32(byte[] b, int o)
++    {
++        return (uint)((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]);
++    }
++
++    public static void WriteUInt32(byte[] b, int o, uint v)
++    {
++        b[o] = (byte)(v >> 24);
++        b[o + 1] = (byte)(v >> 16);
++        b[o + 2] = (byte)(v >> 8);
++        b[o + 3] = (byte)v;
++    }
++
++    private static void WriteUInt32(Stream s, uint v)
++    {
++        s.WriteByte((byte)(v >> 24));
++        s.WriteByte((byte)(v >> 16));
++        s.WriteByte((byte)(v >> 8));
++        s.WriteByte((byte)v);
++    }
++
++    public static byte[] Slice(byte[] b, int offset, int count)
++    {
++        var r = new byte[Math.Max(0, count)];
++        if (count > 0) Buffer.BlockCopy(b, offset, r, 0, count);
++        return r;
++    }
++
++    public static byte[] Concat(params byte[][] parts)
++    {
++        var total = 0;
++        foreach (var p in parts) total += p.Length;
++        var r = new byte[total];
++        var o = 0;
++        foreach (var p in parts)
++        {
++            Buffer.BlockCopy(p, 0, r, o, p.Length);
++            o += p.Length;
++        }
++
++        return r;
++    }
++
++    public static bool BytesEqual(byte[] a, int aOffset, byte[] b, int bOffset, int count)
++    {
++        var diff = 0;
++        for (var i = 0; i < count; i++) diff |= a[aOffset + i] ^ b[bOffset + i];
++        return diff == 0;
++    }
++}
++
++/// <summary>CBC + HMAC data channel (P_DATA_V1): <c>[opcode][HMAC][IV][E(packet id | payload)]</c>.</summary>
++internal sealed class OpenVpnDataChannel : IDisposable
++{
++    private readonly Aes _aes;
++    private readonly byte[] _encKey, _decKey;
++    private readonly HMAC _encHmac, _decHmac;
++    private readonly int _macLen;
++    private readonly object _encLock = new(), _decLock = new();
++    private uint _packetId;
++
++    public OpenVpnDataChannel(byte[] keyBlock, string cipherName, string authName, bool isClient)
++    {
++        var keyLen = CipherKeyLength(cipherName);
++        if (keyLen == 0) throw new NotSupportedException($"Unsupported data cipher {cipherName}");
++        var send = isClient ? 0 : 128;
++        var recv = isClient ? 128 : 0;
++        _encKey = OpenVpnProtocol.Slice(keyBlock, send, keyLen);
++        _decKey = OpenVpnProtocol.Slice(keyBlock, recv, keyLen);
++        _macLen = DigestLength(authName);
++        if (_macLen == 0) throw new NotSupportedException($"Unsupported HMAC {authName}");
++        _encHmac = CreateHmac(authName, OpenVpnProtocol.Slice(keyBlock, send + 64, _macLen));
++        _decHmac = CreateHmac(authName, OpenVpnProtocol.Slice(keyBlock, recv + 64, _macLen));
++        _aes = Aes.Create();
++        _aes.Mode = CipherMode.CBC;
++        _aes.Padding = PaddingMode.PKCS7;
++    }
++
++    public static int CipherKeyLength(string name)
++    {
++        return (name ?? string.Empty).ToUpperInvariant() switch
++        {
++            "AES-128-CBC" => 16,
++            "AES-192-CBC" => 24,
++            "AES-256-CBC" => 32,
++            _ => 0
++        };
++    }
++
++    public static int DigestLength(string name)
++    {
++        return (name ?? string.Empty).ToUpperInvariant() switch
++        {
++            "SHA1" or "SHA" => 20,
++            "SHA256" => 32,
++            "SHA512" => 64,
++            "MD5" => 16,
++            _ => 0
++        };
++    }
++
++    private static HMAC CreateHmac(string name, byte[] key)
++    {
++        return name.ToUpperInvariant() switch
++        {
++            "SHA256" => new HMACSHA256(key),
++            "SHA512" => new HMACSHA512(key),
++            "MD5" => new HMACMD5(key),
++            _ => new HMACSHA1(key)
++        };
++    }
++
++    public byte[] Encrypt(byte[] payload, int offset, int count)
++    {
++        lock (_encLock)
++        {
++            _packetId++;
++            var plain = new byte[4 + count];
++            OpenVpnProtocol.WriteUInt32(plain, 0, _packetId);
++            Buffer.BlockCopy(payload, offset, plain, 4, count);
++            var iv = OpenVpnProtocol.RandomBytes(16);
++            byte[] cipher;
++            using (var enc = _aes.CreateEncryptor(_encKey, iv)) cipher = enc.TransformFinalBlock(plain, 0, plain.Length);
++            var packet = new byte[1 + _macLen + 16 + cipher.Length];
++            packet[0] = OpenVpnProtocol.OpDataV1 << 3;
++            Buffer.BlockCopy(iv, 0, packet, 1 + _macLen, 16);
++            Buffer.BlockCopy(cipher, 0, packet, 1 + _macLen + 16, cipher.Length);
++            var mac = _encHmac.ComputeHash(packet, 1 + _macLen, 16 + cipher.Length);
++            Buffer.BlockCopy(mac, 0, packet, 1, _macLen);
++            return packet;
++        }
++    }
++
++    /// <param name="offset">Start of the HMAC (after the opcode, and after the peer id for P_DATA_V2).</param>
++    /// <returns>The payload, or <c>null</c> when the packet does not authenticate.</returns>
++    public byte[] Decrypt(byte[] packet, int offset, int length)
++    {
++        var count = length - offset;
++        if (count < _macLen + 32) return null;
++        lock (_decLock)
++        {
++            var expect = _decHmac.ComputeHash(packet, offset + _macLen, count - _macLen);
++            if (!OpenVpnProtocol.BytesEqual(expect, 0, packet, offset, _macLen)) return null;
++            var iv = OpenVpnProtocol.Slice(packet, offset + _macLen, 16);
++            var bodyOffset = offset + _macLen + 16;
++            var bodyCount = length - bodyOffset;
++            if (bodyCount % 16 != 0) return null;
++            byte[] plain;
++            try
++            {
++                using var dec = _aes.CreateDecryptor(_decKey, iv);
++                plain = dec.TransformFinalBlock(packet, bodyOffset, bodyCount);
++            }
++            catch (CryptographicException)
++            {
++                return null;
++            }
++
++            return plain.Length >= 4 ? OpenVpnProtocol.Slice(plain, 4, plain.Length - 4) : null;
++        }
++    }
++
++    public void Dispose()
++    {
++        _aes.Dispose();
++        _encHmac.Dispose();
++        _decHmac.Dispose();
++    }
++}
+diff --git a/source/Relay/RelayTunnel.cs b/source/Relay/RelayTunnel.cs
+new file mode 100644
+index 0000000..580859a
+--- /dev/null
++++ b/source/Relay/RelayTunnel.cs
+@@ -0,0 +1,65 @@
++using System;
++using System.IO;
++using System.Net;
++using System.Threading;
++using System.Threading.Tasks;
++
++namespace DLsiteMetadata.Relay;
++
++/// <summary>
++///     An open VPN Gate relay: OpenVPN client + userspace TCP. <see cref="OpenStreamAsync" /> gives a TCP stream whose
++///     bytes travel through the relay; nothing else on the machine is affected.
++/// </summary>
++internal sealed class RelayTunnel : IDisposable
++{
++    private readonly OpenVpnClient _client;
++    private readonly UserTcpStack _stack;
++
++    private RelayTunnel(OpenVpnClient client, UserTcpStack stack)
++    {
++        _client = client;
++        _stack = stack;
++    }
++
++    public bool Alive => !_client.IsClosed;
++    public string Proto => _client.Proto;
++    public string DownReason => _client.DownReason;
++
++    public static async Task<RelayTunnel> OpenAsync(string configText, Action<string> log, TimeSpan timeout,
++        CancellationToken cancel)
++    {
++        var client = new OpenVpnClient(OpenVpnConfig.Parse(configText), log);
++        if (cancel.IsCancellationRequested) throw new IOException("Stopped: another relay answered first");
++        string ip;
++        try
++        {
++            ip = await client.ConnectAsync(timeout, cancel).ConfigureAwait(false);
++        }
++        catch
++        {
++            client.Dispose();
++            throw;
++        }
++
++        // Segments small enough that packet + OpenVPN overhead (+ a WireGuard VPN like Mullvad under it) fit.
++        var mss = client.Proto == "udp" ? 1200 : 1360;
++        var stack = new UserTcpStack(IPAddress.Parse(ip), mss, packet => client.SendIp(packet, 0, packet.Length));
++        client.IpPacketReceived += stack.Deliver;
++        client.Closed += () => stack.Shutdown(client.DownReason);
++        if (client.IsClosed) stack.Shutdown(client.DownReason);
++        log?.Invoke($"relay connected over {client.Proto.ToUpperInvariant()}, tunnel address {ip}");
++        return new RelayTunnel(client, stack);
++    }
++
++    public Task<Stream> OpenStreamAsync(IPAddress ip, int port, CancellationToken cancel)
++    {
++        if (!Alive) throw new IOException($"Relay connection is down: {DownReason}");
++        return _stack.ConnectAsync(ip, port, TimeSpan.FromSeconds(15), cancel);
++    }
++
++    public void Dispose()
++    {
++        _stack.Dispose();
++        _client.Dispose();
++    }
++}
+diff --git a/source/Relay/UserTcpStack.cs b/source/Relay/UserTcpStack.cs
+new file mode 100644
+index 0000000..aa331be
+--- /dev/null
++++ b/source/Relay/UserTcpStack.cs
+@@ -0,0 +1,1058 @@
++using System;
++using System.Collections.Generic;
++using System.Diagnostics;
++using System.IO;
++using System.Linq;
++using System.Net;
++using System.Threading;
++using System.Threading.Tasks;
++
++namespace DLsiteMetadata.Relay;
++
++/// <summary>
++///     A small userspace TCP/IPv4 stack for client connections through the relay tunnel. It only needs to be good
++///     at one thing: downloading through a lossy, high-latency link. So the receive side is the careful part: a 1 MB
++///     window with window scaling, out-of-order reassembly and SACK blocks in every duplicate ACK, so the server
++///     (a normal Linux/CDN TCP) can repair losses without stalling. The send side carries small requests: Reno-style
++///     congestion control, RFC 6298 retransmission timer with Karn's rule, fast retransmit after 3 duplicate ACKs.
++/// </summary>
++internal sealed class UserTcpStack : IDisposable
++{
++    public const int ReceiveBufferSize = 1 << 20;
++    private const int RcvWscale = 5;
++    private const int SendBufferLimit = 256 * 1024;
++    private const int TickMs = 10;
++    private const int DelayedAckMs = 20;
++    private const int MinRtoMs = 300;
++    private const int MaxRtoMs = 30000;
++    private const int MaxRetries = 8;
++
++    private const byte Fin = 0x01, Syn = 0x02, Rst = 0x04, Psh = 0x08, AckFlag = 0x10;
++
++    private static readonly Stopwatch Clock = Stopwatch.StartNew();
++    private static readonly Random Rand = new();
++
++    private readonly object _lock = new();
++    private readonly byte[] _localIp;
++    private readonly Action<byte[]> _output;
++    private readonly int _mss;
++    private readonly Dictionary<(int, uint, int), Connection> _conns = new();
++    private readonly Timer _timer;
++    private ushort _ipId;
++    private int _nextPort;
++    private string _downReason;
++
++    /// <param name="localIp">The tunnel address the relay pushed.</param>
++    /// <param name="mss">Largest segment payload to receive and send (keeps packets plus tunnel overhead under the path MTU).</param>
++    /// <param name="output">Sends one IPv4 packet into the tunnel.</param>
++    public UserTcpStack(IPAddress localIp, int mss, Action<byte[]> output)
++    {
++        _localIp = localIp.GetAddressBytes();
++        _mss = mss;
++        _output = output;
++        lock (Rand)
++        {
++            _nextPort = 49152 + Rand.Next(16000);
++            _ipId = (ushort)Rand.Next(65536);
++        }
++
++        _timer = new Timer(_ => Tick(), null, TickMs, TickMs);
++    }
++
++    private static long Now => Clock.ElapsedMilliseconds;
++
++    private static bool Lt(uint a, uint b) => (int)(a - b) < 0;
++    private static bool Le(uint a, uint b) => (int)(a - b) <= 0;
++
++    // ======================= public API =======================
++
++    public async Task<Stream> ConnectAsync(IPAddress ip, int port, TimeSpan timeout, CancellationToken cancel)
++    {
++        Connection c;
++        lock (_lock)
++        {
++            if (_downReason != null) throw new IOException($"Relay connection is down: {_downReason}");
++            var remote = ToUInt(ip.GetAddressBytes());
++            int localPort;
++            do
++            {
++                localPort = _nextPort++;
++                if (_nextPort > 65535) _nextPort = 49152;
++            } while (_conns.ContainsKey((localPort, remote, port)));
++
++            uint iss;
++            lock (Rand) iss = (uint)Rand.Next() ^ ((uint)Rand.Next() << 1);
++            c = new Connection(this, localPort, remote, ip.GetAddressBytes(), port, iss, _mss);
++            _conns[(localPort, remote, port)] = c;
++            SendSyn(c);
++        }
++
++        using var timeoutCts = new CancellationTokenSource(timeout);
++        using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, cancel);
++        using (linked.Token.Register(() =>
++               {
++                   lock (_lock)
++                       if (c.State == State.SynSent)
++                           Abort(c, timeoutCts.IsCancellationRequested
++                           ? $"TCP connect to {ip}:{port} through the relay timed out"
++                           : "Connect cancelled", false);
++               }))
++        {
++            await c.Connected.Task.ConfigureAwait(false);
++        }
++
++        return new TcpStream(this, c);
++    }
++
++    /// <summary>Delivers an IP packet received from the tunnel.</summary>
++    public void Deliver(byte[] pkt)
++    {
++        if (pkt.Length < 40 || pkt[0] >> 4 != 4 || pkt[9] != 6) return;
++        var ihl = (pkt[0] & 0x0f) * 4;
++        var total = (pkt[2] << 8) | pkt[3];
++        if (total > pkt.Length || total < ihl + 20) return;
++        // Fragments are not reassembled (the MSS keeps the server's packets whole).
++        if ((pkt[6] & 0x3f) != 0 || pkt[7] != 0) return;
++        if (pkt[16] != _localIp[0] || pkt[17] != _localIp[1] || pkt[18] != _localIp[2] || pkt[19] != _localIp[3]) return;
++        var t = ihl;
++        var tcpLen = total - ihl;
++        if (Checksum(pkt, t, tcpLen, PseudoSum(pkt, 12, 16, tcpLen)) != 0) return;
++
++        var seg = new Segment
++        {
++            SrcPort = (pkt[t] << 8) | pkt[t + 1],
++            DstPort = (pkt[t + 2] << 8) | pkt[t + 3],
++            Seq = OpenVpnProtocol.ReadUInt32(pkt, t + 4),
++            Ack = OpenVpnProtocol.ReadUInt32(pkt, t + 8),
++            Flags = pkt[t + 13],
++            Window = (pkt[t + 14] << 8) | pkt[t + 15]
++        };
++        var dataOff = (pkt[t + 12] >> 4) * 4;
++        if (dataOff < 20 || dataOff > tcpLen) return;
++        if ((seg.Flags & Syn) != 0) ParseSynOptions(pkt, t + 20, t + dataOff, seg);
++        seg.Data = pkt;
++        seg.DataOffset = t + dataOff;
++        seg.DataLength = tcpLen - dataOff;
++        var remote = ToUInt(pkt, 12);
++
++        lock (_lock)
++        {
++            if (!_conns.TryGetValue((seg.DstPort, remote, seg.SrcPort), out var c))
++            {
++                if ((seg.Flags & Rst) == 0) SendRstFor(pkt, seg, remote);
++                return;
++            }
++
++            Input(c, seg);
++        }
++    }
++
++    /// <summary>The tunnel went down: every connection fails.</summary>
++    public void Shutdown(string reason)
++    {
++        lock (_lock)
++        {
++            _downReason ??= reason ?? "closed";
++            foreach (var c in _conns.Values.ToList()) Abort(c, $"Relay connection lost: {_downReason}", false);
++        }
++    }
++
++    public void Dispose()
++    {
++        _timer.Dispose();
++        Shutdown("closed");
++    }
++
++    // ======================= connection state =======================
++
++    private enum State
++    {
++        SynSent,
++        Established,
++        Closed
++    }
++
++    private sealed class Segment
++    {
++        public int SrcPort, DstPort, Window, DataOffset, DataLength;
++        public uint Seq, Ack;
++        public byte Flags;
++        public byte[] Data;
++        public int Mss = 536, Wscale = -1;
++        public bool SackOk;
++    }
++
++    private sealed class Connection
++    {
++        public readonly UserTcpStack Stack;
++        public readonly int LocalPort, RemotePort;
++        public readonly uint RemoteIp;
++        public readonly byte[] RemoteIpBytes;
++        public readonly TaskCompletionSource<bool> Connected = new(TaskCreationOptions.RunContinuationsAsynchronously);
++
++        public State State = State.SynSent;
++        public string Error;
++
++        // send side
++        public readonly uint Iss;
++        public uint SndUna, SndNxt, SndMax, SndWl1, SndWl2;
++        public long SndWnd;
++        public int SndWscale;
++        public int Mss;
++        public readonly ByteQueue SendBuf = new();
++        public bool FinQueued, FinSent, FinAcked;
++        public uint FinSeq;
++        public long Cwnd, Ssthresh = long.MaxValue / 4;
++        public int DupAcks;
++        public double Srtt = -1, RttVar;
++        public int Rto = 1000;
++        public int Backoff;
++        public long RtoDeadline;
++        public bool RttTiming;
++        public uint RttSeq;
++        public long RttStart;
++
++        // receive side
++        public uint Irs, RcvNxt, RcvAdvRight;
++        public int RcvWscaleUsed;
++        public bool SackOk;
++        public readonly ByteQueue RecvBuf = new();
++        public readonly List<(uint Seq, byte[] Data, bool Fin)> OutOfOrder = [];
++        public uint LastOooSeq;
++        public bool FinReceived;
++        public int UnackedSegs;
++        public long DelayedAckDeadline;
++
++        public bool AppClosed;
++        public long LingerDeadline;
++
++        public TaskCompletionSource<bool> ReadSignal, WriteSignal;
++
++        public Connection(UserTcpStack stack, int localPort, uint remoteIp, byte[] remoteBytes, int remotePort,
++            uint iss, int mss)
++        {
++            Stack = stack;
++            LocalPort = localPort;
++            RemoteIp = remoteIp;
++            RemoteIpBytes = remoteBytes;
++            RemotePort = remotePort;
++            Iss = iss;
++            SndUna = iss;
++            SndNxt = iss + 1;
++            SndMax = iss + 1;
++            Mss = mss;
++            Cwnd = 10L * mss;
++        }
++
++        public void WakeReader()
++        {
++            var s = ReadSignal;
++            ReadSignal = null;
++            s?.TrySetResult(true);
++        }
++
++        public void WakeWriter()
++        {
++            var s = WriteSignal;
++            WriteSignal = null;
++            s?.TrySetResult(true);
++        }
++    }
++
++    // ======================= input =======================
++
++    private static void ParseSynOptions(byte[] p, int o, int end, Segment seg)
++    {
++        while (o < end)
++        {
++            var kind = p[o];
++            if (kind == 0) break;
++            if (kind == 1)
++            {
++                o++;
++                continue;
++            }
++
++            if (o + 1 >= end) break;
++            var len = p[o + 1];
++            if (len < 2 || o + len > end) break;
++            if (kind == 2 && len == 4) seg.Mss = (p[o + 2] << 8) | p[o + 3];
++            else if (kind == 3 && len == 3) seg.Wscale = Math.Min((int)p[o + 2], 14);
++            else if (kind == 4 && len == 2) seg.SackOk = true;
++            o += len;
++        }
++    }
++
++    private void Input(Connection c, Segment seg)
++    {
++        if (c.State == State.Closed) return;
++
++        if (c.State == State.SynSent)
++        {
++            if ((seg.Flags & AckFlag) != 0 && seg.Ack != c.Iss + 1) return;
++            if ((seg.Flags & Rst) != 0)
++            {
++                if ((seg.Flags & AckFlag) != 0) Abort(c, "Connection refused through the relay", false);
++                return;
++            }
++
++            if ((seg.Flags & (Syn | AckFlag)) != (Syn | AckFlag)) return;
++            c.Irs = seg.Seq;
++            c.RcvNxt = seg.Seq + 1;
++            c.SndUna = seg.Ack;
++            c.Mss = Math.Max(64, Math.Min(_mss, seg.Mss));
++            c.Cwnd = 10L * c.Mss;
++            if (seg.Wscale >= 0)
++            {
++                c.SndWscale = seg.Wscale;
++                c.RcvWscaleUsed = RcvWscale;
++            }
++
++            c.SackOk = seg.SackOk;
++            c.SndWnd = seg.Window;
++            c.SndWl1 = seg.Seq;
++            c.SndWl2 = seg.Ack;
++            c.State = State.Established;
++            c.Backoff = 0;
++            c.RtoDeadline = 0;
++            SendAck(c);
++            c.Connected.TrySetResult(true);
++            TrySend(c);
++            return;
++        }
++
++        // ---- synchronized states ----
++        if ((seg.Flags & Rst) != 0)
++        {
++            var window = (uint)Math.Max(1, (long)c.RcvAdvRight - c.RcvNxt);
++            if (Le(c.RcvNxt, seg.Seq) && Lt(seg.Seq, c.RcvNxt + window) || seg.Seq == c.RcvNxt)
++                Abort(c, "Connection reset by the server", false);
++            return;
++        }
++
++        if ((seg.Flags & Syn) != 0)
++        {
++            // Our ACK of the SYN-ACK got lost: acknowledge again.
++            SendAck(c);
++            return;
++        }
++
++        if ((seg.Flags & AckFlag) == 0) return;
++        ProcessAck(c, seg);
++        if (c.State == State.Closed) return;
++        ProcessData(c, seg);
++        TrySend(c);
++        MaybeFinish(c);
++    }
++
++    private void ProcessAck(Connection c, Segment seg)
++    {
++        var ack = seg.Ack;
++        if (Lt(c.SndMax, ack))
++        {
++            // Acknowledges something never sent.
++            SendAck(c);
++            return;
++        }
++
++        // After a timeout rewound SndNxt, an ACK can cover data that was sent before.
++        if (Lt(c.SndNxt, ack)) c.SndNxt = ack;
++
++        var window = (long)seg.Window << c.SndWscale;
++        var windowChanged = window != c.SndWnd;
++        if (Lt(c.SndWl1, seg.Seq) || (c.SndWl1 == seg.Seq && Le(c.SndWl2, ack)))
++        {
++            c.SndWnd = window;
++            c.SndWl1 = seg.Seq;
++            c.SndWl2 = ack;
++        }
++
++        if (Lt(c.SndUna, ack))
++        {
++            var acked = ack - c.SndUna;
++            var dataAcked = (int)Math.Min(acked, (uint)c.SendBuf.Count);
++            c.SendBuf.Discard(dataAcked);
++            if (c.FinSent && Lt(c.FinSeq, ack)) c.FinAcked = true;
++            c.SndUna = ack;
++            if (c.RttTiming && Le(c.RttSeq, ack))
++            {
++                UpdateRtt(c, Now - c.RttStart);
++                c.RttTiming = false;
++            }
++
++            c.Backoff = 0;
++            c.DupAcks = 0;
++            if (c.Cwnd < c.Ssthresh) c.Cwnd += Math.Min(acked, (uint)c.Mss);
++            else c.Cwnd += Math.Max(1, (long)c.Mss * c.Mss / c.Cwnd);
++            c.RtoDeadline = c.SndUna == c.SndNxt ? 0 : Now + c.Rto;
++            if (dataAcked > 0) c.WakeWriter();
++        }
++        else if (ack == c.SndUna && seg.DataLength == 0 && (seg.Flags & Fin) == 0 && !windowChanged &&
++                 c.SndNxt != c.SndUna)
++        {
++            if (++c.DupAcks == 3)
++            {
++                var flight = (long)(c.SndNxt - c.SndUna);
++                c.Ssthresh = Math.Max(flight / 2, 2L * c.Mss);
++                c.Cwnd = c.Ssthresh;
++                c.RttTiming = false;
++                RetransmitFirst(c);
++            }
++        }
++    }
++
++    private void UpdateRtt(Connection c, long sample)
++    {
++        if (c.Srtt < 0)
++        {
++            c.Srtt = sample;
++            c.RttVar = sample / 2.0;
++        }
++        else
++        {
++            c.RttVar = 0.75 * c.RttVar + 0.25 * Math.Abs(c.Srtt - sample);
++            c.Srtt = 0.875 * c.Srtt + 0.125 * sample;
++        }
++
++        c.Rto = (int)Math.Max(MinRtoMs, Math.Min(MaxRtoMs, c.Srtt + Math.Max(TickMs * 2, 4 * c.RttVar)));
++    }
++
++    private void ProcessData(Connection c, Segment seg)
++    {
++        var len = seg.DataLength;
++        var fin = (seg.Flags & Fin) != 0;
++        if (len == 0 && !fin) return;
++
++        if (c.AppClosed && len > 0 && !c.FinReceived)
++        {
++            // Nobody will read this any more.
++            SendRst(c);
++            Abort(c, "closed", false);
++            return;
++        }
++
++        var seq = seg.Seq;
++        if (Le(seq, c.RcvNxt))
++        {
++            var skip = (int)(c.RcvNxt - seq);
++            var hadHoles = c.OutOfOrder.Count > 0;
++            if (skip < len)
++            {
++                c.RecvBuf.Write(seg.Data, seg.DataOffset + skip, len - skip);
++                c.RcvNxt += (uint)(len - skip);
++                c.UnackedSegs++;
++            }
++
++            if (fin && !c.FinReceived && seq + (uint)len == c.RcvNxt)
++            {
++                c.FinReceived = true;
++                c.RcvNxt++;
++            }
++
++            DrainOutOfOrder(c);
++            if (skip >= len && !fin)
++            {
++                // Pure duplicate: our ACK was lost or the server retransmitted early.
++                SendAck(c);
++                return;
++            }
++
++            c.WakeReader();
++            if (hadHoles || c.FinReceived || c.UnackedSegs >= 2 || skip >= len) SendAck(c);
++            else if (c.DelayedAckDeadline == 0) c.DelayedAckDeadline = Now + DelayedAckMs;
++            return;
++        }
++
++        // Ahead of what we expect: keep it (inside a generous window) and say what we have.
++        if (Lt(seq, c.RcvNxt + (uint)(ReceiveBufferSize * 2)) && !c.OutOfOrder.Any(o => o.Seq == seq && o.Data.Length >= len))
++        {
++            var data = OpenVpnProtocol.Slice(seg.Data, seg.DataOffset, len);
++            c.OutOfOrder.RemoveAll(o => o.Seq == seq);
++            c.OutOfOrder.Add((seq, data, fin));
++            c.LastOooSeq = seq;
++        }
++
++        SendAck(c);
++    }
++
++    private static void DrainOutOfOrder(Connection c)
++    {
++        var progress = true;
++        while (progress && c.OutOfOrder.Count > 0)
++        {
++            progress = false;
++            for (var i = 0; i < c.OutOfOrder.Count; i++)
++            {
++                var (seq, data, fin) = c.OutOfOrder[i];
++                var end = seq + (uint)data.Length;
++                if (Lt(c.RcvNxt, seq)) continue;
++                if (Lt(c.RcvNxt, end))
++                {
++                    var skip = (int)(c.RcvNxt - seq);
++                    c.RecvBuf.Write(data, skip, data.Length - skip);
++                    c.RcvNxt = end;
++                }
++
++                if (fin && !c.FinReceived && end == c.RcvNxt)
++                {
++                    c.FinReceived = true;
++                    c.RcvNxt++;
++                }
++
++                c.OutOfOrder.RemoveAt(i);
++                progress = true;
++                break;
++            }
++        }
++    }
++
++    private void MaybeFinish(Connection c)
++    {
++        if (c.AppClosed && c.FinReceived && c.FinAcked) Remove(c);
++    }
++
++    // ======================= output =======================
++
++    private void TrySend(Connection c)
++    {
++        if (c.State != State.Established) return;
++        while (true)
++        {
++            var flight = (long)(c.SndNxt - c.SndUna);
++            var dataSent = (int)Math.Min(flight, c.SendBuf.Count);
++            var unsent = c.FinSent ? 0 : c.SendBuf.Count - dataSent;
++            if (unsent > 0)
++            {
++                var wnd = Math.Min(c.Cwnd, c.SndWnd);
++                var avail = wnd - flight;
++                if (avail <= 0)
++                {
++                    // Zero window: the retransmission timer doubles as the persist timer.
++                    if (c.RtoDeadline == 0) c.RtoDeadline = Now + c.Rto;
++                    return;
++                }
++
++                var n = (int)Math.Min(Math.Min(c.Mss, unsent), avail);
++                if (n < c.Mss && n < unsent && flight > 0) return;
++                var data = new byte[n];
++                c.SendBuf.Peek(dataSent, data, 0, n);
++                SendSegment(c, c.SndNxt, AckFlag | Psh, data, 0, n);
++                if (!c.RttTiming)
++                {
++                    c.RttTiming = true;
++                    c.RttSeq = c.SndNxt + (uint)n;
++                    c.RttStart = Now;
++                }
++
++                c.SndNxt += (uint)n;
++                if (Lt(c.SndMax, c.SndNxt)) c.SndMax = c.SndNxt;
++                if (c.RtoDeadline == 0) c.RtoDeadline = Now + c.Rto;
++                continue;
++            }
++
++            if (c.FinQueued && !c.FinSent)
++            {
++                c.FinSeq = c.SndNxt;
++                SendSegment(c, c.SndNxt, AckFlag | Fin, null, 0, 0);
++                c.SndNxt++;
++                if (Lt(c.SndMax, c.SndNxt)) c.SndMax = c.SndNxt;
++                c.FinSent = true;
++                if (c.RtoDeadline == 0) c.RtoDeadline = Now + c.Rto;
++            }
++
++            return;
++        }
++    }
++
++    /// <summary>Sends the oldest unacknowledged segment again (also the zero-window probe).</summary>
++    private void RetransmitFirst(Connection c)
++    {
++        var n = Math.Min(c.Mss, c.SendBuf.Count);
++        if (n > 0)
++        {
++            var data = new byte[n];
++            c.SendBuf.Peek(0, data, 0, n);
++            SendSegment(c, c.SndUna, AckFlag | Psh, data, 0, n);
++            if (Lt(c.SndNxt, c.SndUna + (uint)n)) c.SndNxt = c.SndUna + (uint)n;
++            if (Lt(c.SndMax, c.SndNxt)) c.SndMax = c.SndNxt;
++        }
++        else if (c.FinSent && !c.FinAcked)
++        {
++            SendSegment(c, c.FinSeq, AckFlag | Fin, null, 0, 0);
++        }
++
++        c.RtoDeadline = Now + c.Rto;
++    }
++
++    private void OnRetransmitTimeout(Connection c)
++    {
++        if (++c.Backoff > MaxRetries)
++        {
++            SendRst(c);
++            Abort(c, "The server stopped answering through the relay", false);
++            return;
++        }
++
++        c.Rto = Math.Min(MaxRtoMs, c.Rto * 2);
++        if (c.State == State.SynSent)
++        {
++            SendSyn(c);
++            return;
++        }
++
++        var flight = (long)(c.SndNxt - c.SndUna);
++        c.Ssthresh = Math.Max(flight / 2, 2L * c.Mss);
++        c.Cwnd = c.Mss;
++        c.RttTiming = false;
++        c.DupAcks = 0;
++        // Go back: everything after the first segment is sent again as ACKs come back.
++        c.SndNxt = c.SndUna;
++        if (c.FinSent && !c.FinAcked)
++        {
++            if (c.SendBuf.Count > 0) c.FinSent = false;
++            else c.SndNxt = c.FinSeq + 1;
++        }
++
++        RetransmitFirst(c);
++    }
++
++    private void SendSyn(Connection c)
++    {
++        SendSegment(c, c.Iss, Syn, null, 0, 0, true);
++        c.RtoDeadline = Now + c.Rto;
++    }
++
++    private void SendAck(Connection c)
++    {
++        if (c.State == State.Closed) return;
++        SendSegment(c, c.SndNxt, AckFlag, null, 0, 0);
++    }
++
++    private void SendRst(Connection c)
++    {
++        SendSegment(c, c.SndNxt, Rst | AckFlag, null, 0, 0);
++    }
++
++    private void SendRstFor(byte[] pkt, Segment seg, uint remote)
++    {
++        var fake = new Connection(this, seg.DstPort, remote, OpenVpnProtocol.Slice(pkt, 12, 4), seg.SrcPort, 0, _mss)
++        {
++            State = State.Established,
++            RcvNxt = seg.Seq + (uint)seg.DataLength + ((seg.Flags & (Syn | Fin)) != 0 ? 1u : 0u)
++        };
++        var flags = (seg.Flags & AckFlag) != 0 ? Rst : (byte)(Rst | AckFlag);
++        SendSegment(fake, (seg.Flags & AckFlag) != 0 ? seg.Ack : 0, flags, null, 0, 0);
++    }
++
++    private int AdvertisedWindow(Connection c, bool syn)
++    {
++        var free = (long)ReceiveBufferSize - c.RecvBuf.Count;
++        if (syn) return (int)Math.Min(65535, free);
++        // Never move the right edge of the window back.
++        var keep = (long)(uint)(c.RcvAdvRight - c.RcvNxt);
++        if (keep > ReceiveBufferSize * 2L) keep = 0;
++        var wnd = Math.Max(0, Math.Max(free, keep));
++        var scaled = (wnd + (1 << c.RcvWscaleUsed) - 1) >> c.RcvWscaleUsed;
++        scaled = Math.Min(65535, scaled);
++        c.RcvAdvRight = c.RcvNxt + (uint)(scaled << c.RcvWscaleUsed);
++        return (int)scaled;
++    }
++
++    private void SendSegment(Connection c, uint seq, byte flags, byte[] data, int off, int len, bool synOptions = false)
++    {
++        byte[] options = null;
++        if (synOptions)
++        {
++            options =
++            [
++                2, 4, (byte)(_mss >> 8), (byte)_mss, // MSS
++                1, 3, 3, RcvWscale, // NOP, window scale
++                1, 1, 4, 2 // NOP NOP SACK permitted
++            ];
++        }
++        else if ((flags & AckFlag) != 0 && c.SackOk && c.OutOfOrder.Count > 0)
++        {
++            options = SackOption(c);
++        }
++
++        var optLen = options?.Length ?? 0;
++        var tcpLen = 20 + optLen + len;
++        var total = 20 + tcpLen;
++        var p = new byte[total];
++        p[0] = 0x45;
++        p[2] = (byte)(total >> 8);
++        p[3] = (byte)total;
++        var id = _ipId++;
++        p[4] = (byte)(id >> 8);
++        p[5] = (byte)id;
++        p[6] = 0x40; // don't fragment
++        p[8] = 64;
++        p[9] = 6;
++        Buffer.BlockCopy(_localIp, 0, p, 12, 4);
++        Buffer.BlockCopy(c.RemoteIpBytes, 0, p, 16, 4);
++        var ipSum = Checksum(p, 0, 20, 0);
++        p[10] = (byte)(ipSum >> 8);
++        p[11] = (byte)ipSum;
++
++        const int t = 20;
++        p[t] = (byte)(c.LocalPort >> 8);
++        p[t + 1] = (byte)c.LocalPort;
++        p[t + 2] = (byte)(c.RemotePort >> 8);
++        p[t + 3] = (byte)c.RemotePort;
++        OpenVpnProtocol.WriteUInt32(p, t + 4, seq);
++        if ((flags & AckFlag) != 0) OpenVpnProtocol.WriteUInt32(p, t + 8, c.RcvNxt);
++        p[t + 12] = (byte)(((20 + optLen) / 4) << 4);
++        p[t + 13] = flags;
++        var win = AdvertisedWindow(c, synOptions);
++        p[t + 14] = (byte)(win >> 8);
++        p[t + 15] = (byte)win;
++        if (options != null) Buffer.BlockCopy(options, 0, p, t + 20, optLen);
++        if (len > 0) Buffer.BlockCopy(data, off, p, t + 20 + optLen, len);
++        var sum = Checksum(p, t, tcpLen, PseudoSum(p, 12, 16, tcpLen));
++        p[t + 16] = (byte)(sum >> 8);
++        p[t + 17] = (byte)sum;
++
++        if ((flags & AckFlag) != 0)
++        {
++            c.UnackedSegs = 0;
++            c.DelayedAckDeadline = 0;
++        }
++
++        try
++        {
++            _output(p);
++        }
++        catch
++        {
++            // The tunnel reports its own failures.
++        }
++    }
++
++    /// <summary>SACK blocks for what we hold beyond a hole, the block with the latest arrival first (RFC 2018).</summary>
++    private static byte[] SackOption(Connection c)
++    {
++        var ranges = new List<(uint Start, uint End)>();
++        foreach (var (seq, data, _) in c.OutOfOrder.OrderBy(o => o.Seq - c.RcvNxt))
++        {
++            var end = seq + (uint)data.Length;
++            if (ranges.Count > 0 && Le(seq, ranges[ranges.Count - 1].End))
++            {
++                var last = ranges[ranges.Count - 1];
++                if (Lt(last.End, end)) ranges[ranges.Count - 1] = (last.Start, end);
++            }
++            else
++            {
++                ranges.Add((seq, end));
++            }
++        }
++
++        var first = ranges.FindIndex(r => Le(r.Start, c.LastOooSeq) && Lt(c.LastOooSeq, r.End));
++        if (first > 0)
++        {
++            var r = ranges[first];
++            ranges.RemoveAt(first);
++            ranges.Insert(0, r);
++        }
++
++        var count = Math.Min(4, ranges.Count);
++        var opt = new byte[2 + 2 + count * 8];
++        opt[0] = 1;
++        opt[1] = 1;
++        opt[2] = 5;
++        opt[3] = (byte)(2 + count * 8);
++        for (var i = 0; i < count; i++)
++        {
++            OpenVpnProtocol.WriteUInt32(opt, 4 + i * 8, ranges[i].Start);
++            OpenVpnProtocol.WriteUInt32(opt, 8 + i * 8, ranges[i].End);
++        }
++
++        return opt;
++    }
++
++    // ======================= timers, teardown =======================
++
++    private void Tick()
++    {
++        lock (_lock)
++        {
++            var now = Now;
++            foreach (var c in _conns.Values.ToList())
++            {
++                if (c.State == State.Closed) continue;
++                if (c.LingerDeadline != 0 && now >= c.LingerDeadline)
++                {
++                    if (!(c.FinReceived && c.FinAcked)) SendRst(c);
++                    Remove(c);
++                    continue;
++                }
++
++                if (c.DelayedAckDeadline != 0 && now >= c.DelayedAckDeadline) SendAck(c);
++                if (c.RtoDeadline != 0 && now >= c.RtoDeadline) OnRetransmitTimeout(c);
++            }
++        }
++    }
++
++    private void Abort(Connection c, string reason, bool _)
++    {
++        if (c.State == State.Closed) return;
++        c.Error ??= reason;
++        c.State = State.Closed;
++        _conns.Remove((c.LocalPort, c.RemoteIp, c.RemotePort));
++        c.Connected.TrySetException(new IOException(reason));
++        c.WakeReader();
++        c.WakeWriter();
++    }
++
++    private void Remove(Connection c)
++    {
++        c.State = State.Closed;
++        c.Error ??= "closed";
++        _conns.Remove((c.LocalPort, c.RemoteIp, c.RemotePort));
++        c.WakeReader();
++        c.WakeWriter();
++    }
++
++    // ======================= stream operations =======================
++
++    private async Task<int> ReadAsync(Connection c, byte[] buffer, int offset, int count, CancellationToken cancel)
++    {
++        while (true)
++        {
++            Task wait;
++            lock (_lock)
++            {
++                if (c.RecvBuf.Count > 0)
++                {
++                    var n = c.RecvBuf.Read(buffer, offset, count);
++                    // Window update once the reader has freed a good part of the buffer beyond what was offered.
++                    var offered = (long)(uint)(c.RcvAdvRight - c.RcvNxt);
++                    var free = (long)ReceiveBufferSize - c.RecvBuf.Count;
++                    if (c.State == State.Established && free - offered >= Math.Max(ReceiveBufferSize / 4, 2L * c.Mss))
++                        SendAck(c);
++                    return n;
++                }
++
++                if (c.FinReceived) return 0;
++                if (c.State == State.Closed) throw new IOException(c.Error ?? "Connection closed");
++                c.ReadSignal ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
++                wait = c.ReadSignal.Task;
++            }
++
++            if (cancel.CanBeCanceled)
++            {
++                var cancelled = new TaskCompletionSource<bool>();
++                using (cancel.Register(() => cancelled.TrySetResult(true)))
++                {
++                    if (await Task.WhenAny(wait, cancelled.Task).ConfigureAwait(false) != wait)
++                        throw new OperationCanceledException(cancel);
++                }
++            }
++            else
++            {
++                await wait.ConfigureAwait(false);
++            }
++        }
++    }
++
++    private async Task WriteAsync(Connection c, byte[] buffer, int offset, int count, CancellationToken cancel)
++    {
++        while (count > 0)
++        {
++            Task wait = null;
++            lock (_lock)
++            {
++                if (c.State == State.Closed || c.FinQueued) throw new IOException(c.Error ?? "Connection closed");
++                var space = SendBufferLimit - c.SendBuf.Count;
++                if (space > 0)
++                {
++                    var n = Math.Min(space, count);
++                    c.SendBuf.Write(buffer, offset, n);
++                    offset += n;
++                    count -= n;
++                    TrySend(c);
++                }
++                else
++                {
++                    c.WriteSignal ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
++                    wait = c.WriteSignal.Task;
++                }
++            }
++
++            if (wait != null)
++            {
++                cancel.ThrowIfCancellationRequested();
++                await wait.ConfigureAwait(false);
++            }
++        }
++    }
++
++    private void CloseFromApp(Connection c)
++    {
++        lock (_lock)
++        {
++            if (c.State == State.Closed || c.AppClosed) return;
++            c.AppClosed = true;
++            if (c.State == State.SynSent || !c.FinReceived)
++            {
++                // Abortive close: the server may still be sending (keep-alive connection, unread data).
++                SendRst(c);
++                Abort(c, "closed", false);
++                return;
++            }
++
++            c.FinQueued = true;
++            c.LingerDeadline = Now + 5000;
++            TrySend(c);
++            MaybeFinish(c);
++        }
++    }
++
++    // ======================= checksums =======================
++
++    private static uint ToUInt(byte[] b, int o = 0) => OpenVpnProtocol.ReadUInt32(b, o);
++
++    private static uint PseudoSum(byte[] p, int src, int dst, int tcpLen)
++    {
++        uint sum = 0;
++        for (var i = 0; i < 4; i += 2)
++        {
++            sum += (uint)((p[src + i] << 8) | p[src + i + 1]);
++            sum += (uint)((p[dst + i] << 8) | p[dst + i + 1]);
++        }
++
++        return sum + 6 + (uint)tcpLen;
++    }
++
++    private static ushort Checksum(byte[] p, int start, int length, uint initial)
++    {
++        var sum = initial;
++        var end = start + length;
++        var i = start;
++        for (; i + 1 < end; i += 2) sum += (uint)((p[i] << 8) | p[i + 1]);
++        if (i < end) sum += (uint)(p[i] << 8);
++        while (sum >> 16 != 0) sum = (sum & 0xffff) + (sum >> 16);
++        return (ushort)~sum;
++    }
++
++    // ======================= stream =======================
++
++    private sealed class TcpStream : Stream
++    {
++        private readonly Connection _c;
++        private readonly UserTcpStack _stack;
++        private int _disposed;
++
++        public TcpStream(UserTcpStack stack, Connection c)
++        {
++            _stack = stack;
++            _c = c;
++        }
++
++        public override bool CanRead => true;
++        public override bool CanSeek => false;
++        public override bool CanWrite => true;
++        public override long Length => throw new NotSupportedException();
++        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
++
++        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
++        {
++            return _stack.ReadAsync(_c, buffer, offset, count, cancellationToken);
++        }
++
++        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
++        {
++            return _stack.WriteAsync(_c, buffer, offset, count, cancellationToken);
++        }
++
++        public override int Read(byte[] buffer, int offset, int count)
++        {
++            return ReadAsync(buffer, offset, count, CancellationToken.None).GetAwaiter().GetResult();
++        }
++
++        public override void Write(byte[] buffer, int offset, int count)
++        {
++            WriteAsync(buffer, offset, count, CancellationToken.None).GetAwaiter().GetResult();
++        }
++
++        public override IAsyncResult BeginRead(byte[] buffer, int offset, int count, AsyncCallback callback, object state)
++        {
++            return Apm.Begin(ReadAsync(buffer, offset, count, CancellationToken.None), callback, state);
++        }
++
++        public override int EndRead(IAsyncResult asyncResult) => Apm.End<int>(asyncResult);
++
++        public override IAsyncResult BeginWrite(byte[] buffer, int offset, int count, AsyncCallback callback, object state)
++        {
++            return Apm.Begin(WriteAsync(buffer, offset, count, CancellationToken.None), callback, state);
++        }
++
++        public override void EndWrite(IAsyncResult asyncResult) => Apm.End(asyncResult);
++
++        public override void Flush() { }
++        public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
++        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
++        public override void SetLength(long value) => throw new NotSupportedException();
++
++        protected override void Dispose(bool disposing)
++        {
++            if (Interlocked.Exchange(ref _disposed, 1) == 0) _stack.CloseFromApp(_c);
++            base.Dispose(disposing);
++        }
++    }
++}
++
++/// <summary>Growable ring buffer of bytes.</summary>
++internal sealed class ByteQueue
++{
++    private byte[] _buf = new byte[4096];
++    private int _head;
++
++    public int Count { get; private set; }
++
++    public void Write(byte[] src, int offset, int count)
++    {
++        if (count <= 0) return;
++        Ensure(Count + count);
++        var tail = (_head + Count) % _buf.Length;
++        var first = Math.Min(count, _buf.Length - tail);
++        Buffer.BlockCopy(src, offset, _buf, tail, first);
++        if (first < count) Buffer.BlockCopy(src, offset + first, _buf, 0, count - first);
++        Count += count;
++    }
++
++    public void Peek(int start, byte[] dst, int offset, int count)
++    {
++        var pos = (_head + start) % _buf.Length;
++        var first = Math.Min(count, _buf.Length - pos);
++        Buffer.BlockCopy(_buf, pos, dst, offset, first);
++        if (first < count) Buffer.BlockCopy(_buf, 0, dst, offset + first, count - first);
++    }
++
++    public int Read(byte[] dst, int offset, int count)
++    {
++        count = Math.Min(count, Count);
++        if (count <= 0) return 0;
++        Peek(0, dst, offset, count);
++        Discard(count);
++        return count;
++    }
++
++    public void Discard(int count)
++    {
++        count = Math.Min(count, Count);
++        _head = (_head + count) % _buf.Length;
++        Count -= count;
++        if (Count == 0) _head = 0;
++    }
++
++    private void Ensure(int capacity)
++    {
++        if (capacity <= _buf.Length) return;
++        var size = _buf.Length;
++        while (size < capacity) size *= 2;
++        var next = new byte[size];
++        Peek(0, next, 0, Count);
++        _buf = next;
++        _head = 0;
++    }
++}
+diff --git a/source/Relay/VpnGateList.cs b/source/Relay/VpnGateList.cs
+new file mode 100644
+index 0000000..73b5060
+--- /dev/null
++++ b/source/Relay/VpnGateList.cs
+@@ -0,0 +1,314 @@
++using System;
++using System.Collections.Generic;
++using System.Globalization;
++using System.IO;
++using System.Linq;
++using System.Net.Http;
++using System.Text;
++using System.Text.RegularExpressions;
++using System.Threading;
++using System.Threading.Tasks;
++
++namespace DLsiteMetadata.Relay;
++
++internal sealed class VpnGateRelay
++{
++    public string Ip;
++    public string Host;
++    public double SpeedMbps;
++    public int Ping;
++    public string Protocol;
++    public string Config;
++}
++
++/// <summary>
++///     The VPN Gate relay list (<c>https://www.vpngate.net/api/iphone/</c>), cached so that a relay session never
++///     waits for vpngate.net (which is often slow): a list younger than 30 min is used as is; up to 7 days old it is
++///     used at once while a fresh one downloads in the background; with nothing on disk, the last relay that worked
++///     (stored with its config) is tried while the list downloads.
++/// </summary>
++internal sealed class VpnGateList
++{
++    public const string ApiUrl = "https://www.vpngate.net/api/iphone/";
++    private const long MaxListBytes = 12_000_000;
++    private static readonly TimeSpan Fresh = TimeSpan.FromMinutes(30);
++    private static readonly TimeSpan Stale = TimeSpan.FromDays(7);
++
++    /// <summary>Directives that run programs or touch files: configs come from strangers.</summary>
++    public static readonly Regex Blocked = new(
++        @"^\s*(?:up|down|route-up|route-pre-down|ipchange|client-connect|client-disconnect|learn-address|tls-verify|plugin|script-security|management|config|askpass|auth-user-pass-verify|cd|log|log-append|writepid|status|daemon|service)\b",
++        RegexOptions.IgnoreCase | RegexOptions.Multiline);
++
++    private static readonly Regex HasRemote = new(@"^\s*remote\s", RegexOptions.IgnoreCase | RegexOptions.Multiline);
++
++    private static readonly Dictionary<string, Task<string>> Downloads = new();
++
++    private readonly string _dir;
++    private readonly Action<string> _log;
++    private readonly Func<CancellationToken, Task<string>> _download;
++
++    public VpnGateList(string dir, Action<string> log, Func<CancellationToken, Task<string>> download = null)
++    {
++        _dir = dir;
++        _log = log ?? (_ => { });
++        _download = download ?? DownloadAsync;
++    }
++
++    private string CachePath => Path.Combine(_dir, "servers.csv");
++    private string LastGoodPath => Path.Combine(_dir, "last-good.txt");
++
++    // ---------------- parsing ----------------
++
++    private static List<string> ParseCsvLine(string line)
++    {
++        var output = new List<string>();
++        var field = new StringBuilder();
++        var quoted = false;
++        for (var i = 0; i < line.Length; i++)
++        {
++            var ch = line[i];
++            if (quoted)
++            {
++                if (ch == '"' && i + 1 < line.Length && line[i + 1] == '"')
++                {
++                    field.Append('"');
++                    i++;
++                }
++                else if (ch == '"') quoted = false;
++                else field.Append(ch);
++            }
++            else if (ch == '"') quoted = true;
++            else if (ch == ',')
++            {
++                output.Add(field.ToString());
++                field.Clear();
++            }
++            else field.Append(ch);
++        }
++
++        output.Add(field.ToString());
++        return output;
++    }
++
++    /// <summary>Relays of one country, fastest first, without configs that ask for scripts or files.</summary>
++    public static List<VpnGateRelay> Parse(string data, string country = "JP")
++    {
++        var lines = (data ?? string.Empty).TrimStart('﻿').Split('\n')
++            .Select(l => l.TrimEnd('\r'))
++            .Where(l => l.Trim().Length > 0 && !l.StartsWith("*"))
++            .ToList();
++        var headerIndex = lines.FindIndex(l => l.TrimStart('#').StartsWith("HostName,"));
++        if (headerIndex < 0) throw new InvalidDataException("VPN Gate CSV header missing");
++        var header = ParseCsvLine(lines[headerIndex].TrimStart('#'));
++        int Col(string name) => header.IndexOf(name);
++        var cCountry = Col("CountryShort");
++        var cIp = Col("IP");
++        var cHost = Col("HostName");
++        var cSpeed = Col("Speed");
++        var cPing = Col("Ping");
++        var cConfig = Col("OpenVPN_ConfigData_Base64");
++        var relays = new List<VpnGateRelay>();
++        foreach (var line in lines.Skip(headerIndex + 1))
++        {
++            var cells = ParseCsvLine(line);
++            string Cell(int i) => i >= 0 && i < cells.Count ? cells[i] : string.Empty;
++            if (Cell(cCountry) != country) continue;
++            var ip = Cell(cIp).Trim();
++            if (!Regex.IsMatch(ip, @"^[0-9.]+$")) continue;
++            string config;
++            try
++            {
++                var raw = Cell(cConfig).Trim();
++                if (raw.Length == 0) continue;
++                config = Encoding.UTF8.GetString(Convert.FromBase64String(raw));
++            }
++            catch (FormatException)
++            {
++                continue;
++            }
++
++            if (!IsSafe(config)) continue;
++            var proto = Regex.Match(config, @"^\s*proto\s+(\S+)", RegexOptions.IgnoreCase | RegexOptions.Multiline);
++            relays.Add(new VpnGateRelay
++            {
++                Ip = ip,
++                Host = Cell(cHost),
++                SpeedMbps = (long.TryParse(Cell(cSpeed), out var speed) ? speed : 0) / 1_000_000.0,
++                Ping = int.TryParse(Cell(cPing), out var ping) ? ping : 0,
++                Protocol = proto.Success && proto.Groups[1].Value.ToLowerInvariant().StartsWith("udp") ? "UDP" : "TCP",
++                Config = config
++            });
++        }
++
++        return relays.OrderByDescending(r => r.SpeedMbps).ToList();
++    }
++
++    public static bool IsSafe(string config)
++    {
++        return config != null && HasRemote.IsMatch(config) && !Blocked.IsMatch(config);
++    }
++
++    /// <summary>The last relay that worked first, then the fastest.</summary>
++    public static List<VpnGateRelay> Order(IEnumerable<VpnGateRelay> relays, string preferredIp, int max)
++    {
++        return relays.OrderBy(r => r.Ip == preferredIp ? 0 : 1).Take(max).ToList();
++    }
++
++    // ---------------- cache ----------------
++
++    private (string Text, TimeSpan Age)? ReadCache()
++    {
++        try
++        {
++            var info = new FileInfo(CachePath);
++            if (!info.Exists) return null;
++            return (File.ReadAllText(CachePath, Encoding.UTF8), DateTime.UtcNow - info.LastWriteTimeUtc);
++        }
++        catch (IOException)
++        {
++            return null;
++        }
++        catch (UnauthorizedAccessException)
++        {
++            return null;
++        }
++    }
++
++    private async Task<string> DownloadAsync(CancellationToken cancel)
++    {
++        using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(90) };
++        using var response = await client.GetAsync(ApiUrl, HttpCompletionOption.ResponseHeadersRead, cancel)
++            .ConfigureAwait(false);
++        using var body = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
++        var ms = new MemoryStream();
++        var buf = new byte[81920];
++        int n;
++        while ((n = await body.ReadAsync(buf, 0, buf.Length, cancel).ConfigureAwait(false)) > 0)
++        {
++            ms.Write(buf, 0, n);
++            if (ms.Length > MaxListBytes) throw new IOException("VPN Gate list is unexpectedly large");
++        }
++
++        var text = Encoding.UTF8.GetString(ms.ToArray());
++        if ((int)response.StatusCode != 200 || !text.Contains("OpenVPN_ConfigData_Base64"))
++            throw new IOException($"VPN Gate answered without a relay list (HTTP {(int)response.StatusCode})");
++        return text;
++    }
++
++    /// <summary>One download at a time per folder: a prefetch and a relay session share it.</summary>
++    private Task<string> Download()
++    {
++        lock (Downloads)
++        {
++            if (Downloads.TryGetValue(_dir, out var running)) return running;
++            var task = Task.Run(async () =>
++            {
++                var started = DateTime.UtcNow;
++                try
++                {
++                    var text = await _download(CancellationToken.None).ConfigureAwait(false);
++                    Directory.CreateDirectory(_dir);
++                    var tmp = CachePath + ".tmp";
++                    File.WriteAllText(tmp, text, new UTF8Encoding(false));
++                    if (File.Exists(CachePath)) File.Delete(CachePath);
++                    File.Move(tmp, CachePath);
++                    _log($"VPN Gate list downloaded in {(DateTime.UtcNow - started).TotalSeconds:0.0} s ({text.Length / 1024} KB)");
++                    return text;
++                }
++                finally
++                {
++                    lock (Downloads) Downloads.Remove(_dir);
++                }
++            });
++            Downloads[_dir] = task;
++            return task;
++        }
++    }
++
++    /// <summary>
++    ///     What to start with right now: the cached list (null when nothing usable is cached) and the download in
++    ///     progress (null when the cache is fresh).
++    /// </summary>
++    public (string Text, Task<string> Update) ListNow()
++    {
++        var cache = ReadCache();
++        if (cache != null && cache.Value.Age < Fresh) return (cache.Value.Text, null);
++        var update = Download();
++        if (cache != null && cache.Value.Age < Stale)
++        {
++            _log($"Using the VPN Gate list from {cache.Value.Age.TotalMinutes:0} min ago while a fresh one downloads");
++            return (cache.Value.Text, update);
++        }
++
++        return (null, update);
++    }
++
++    /// <summary>Background refresh (Playnite start): only when the cached list is not fresh.</summary>
++    public void Prefetch()
++    {
++        var cache = ReadCache();
++        if (cache != null && cache.Value.Age < Fresh) return;
++        Download().ContinueWith(t => _log($"VPN Gate list prefetch failed: {t.Exception?.InnerException?.Message}"),
++            TaskContinuationOptions.OnlyOnFaulted);
++    }
++
++    // ---------------- last good relay ----------------
++
++    public string ReadLastGoodIp()
++    {
++        return ReadLastGood()?.Ip;
++    }
++
++    /// <summary>The last relay that worked (at most 7 days ago), with its config.</summary>
++    public VpnGateRelay ReadLastGood()
++    {
++        try
++        {
++            if (!File.Exists(LastGoodPath)) return null;
++            var values = File.ReadAllLines(LastGoodPath)
++                .Select(l => l.Split(new[] { '=' }, 2))
++                .Where(p => p.Length == 2)
++                .ToDictionary(p => p[0], p => p[1]);
++            string Get(string key) => values.TryGetValue(key, out var v) ? v : null;
++            var tested = long.TryParse(Get("testedAt"), out var t) ? t : 0;
++            if (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - tested > (long)Stale.TotalMilliseconds) return null;
++            var config = Encoding.UTF8.GetString(Convert.FromBase64String(Get("config") ?? string.Empty));
++            if (string.IsNullOrEmpty(Get("ip")) || !IsSafe(config)) return null;
++            return new VpnGateRelay
++            {
++                Ip = Get("ip"),
++                Host = Get("host") ?? string.Empty,
++                Protocol = Get("protocol") ?? "TCP",
++                SpeedMbps = double.TryParse(Get("speed"), NumberStyles.Float, CultureInfo.InvariantCulture, out var s)
++                    ? s
++                    : 0,
++                Config = config
++            };
++        }
++        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FormatException)
++        {
++            return null;
++        }
++    }
++
++    public void WriteLastGood(VpnGateRelay relay)
++    {
++        try
++        {
++            Directory.CreateDirectory(_dir);
++            File.WriteAllLines(LastGoodPath,
++            [
++                "ip=" + relay.Ip,
++                "host=" + relay.Host,
++                "protocol=" + relay.Protocol,
++                "speed=" + relay.SpeedMbps.ToString(CultureInfo.InvariantCulture),
++                "testedAt=" + DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
++                "config=" + Convert.ToBase64String(Encoding.UTF8.GetBytes(relay.Config))
++            ]);
++        }
++        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
++        {
++            _log($"Could not save the last good relay: {ex.Message}");
++        }
++    }
++}
+diff --git a/source/RelayImages.cs b/source/RelayImages.cs
+new file mode 100644
+index 0000000..48eb8da
+--- /dev/null
++++ b/source/RelayImages.cs
+@@ -0,0 +1,124 @@
++using System;
++using System.Collections.Concurrent;
++using System.Collections.Generic;
++using System.IO;
++using System.Linq;
++using System.Net.Http;
++using System.Threading.Tasks;
++using DLsiteMetadata.Relay;
++using Playnite.SDK;
++using Playnite.SDK.Models;
++
++namespace DLsiteMetadata;
++
++/// <summary>
++///     Images of a work fetched through the Japan relay (a region-locked work's images may be locked too). Downloads
++///     start as soon as the metadata is in, six at a time over the already open relay, so they are usually ready when
++///     Playnite asks for them. Any image the relay cannot get falls back to its normal URL.
++/// </summary>
++internal sealed class RelayImages
++{
++    private static readonly ILogger Logger = LogManager.GetLogger();
++
++    private readonly JapanRelay _relay;
++    private readonly string _cacheDirectory;
++    private readonly ConcurrentDictionary<string, Task<byte[]>> _downloads = new();
++
++    public RelayImages(JapanRelay relay, string cacheDirectory)
++    {
++        _relay = relay;
++        _cacheDirectory = cacheDirectory;
++    }
++
++    public void Prefetch(IEnumerable<string> urls)
++    {
++        foreach (var url in urls.Where(u => !string.IsNullOrEmpty(u)).Distinct()) Get(url);
++    }
++
++    private Task<byte[]> Get(string url)
++    {
++        return _downloads.GetOrAdd(url, u => Task.Run(() => DownloadAsync(u)));
++    }
++
++    private async Task<byte[]> DownloadAsync(string url)
++    {
++        try
++        {
++            return await _relay.RunAsync(async session =>
++            {
++                using var request = new HttpRequestMessage(HttpMethod.Get, url);
++                request.Headers.Referrer = new Uri(DLsiteProductApi.SiteBaseUrl);
++                using var response = await session.Client.SendAsync(request).ConfigureAwait(false);
++                if (!response.IsSuccessStatusCode)
++                    throw new HttpRequestException($"HTTP {(int)response.StatusCode}");
++                var bytes = await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
++                return bytes.Length > 0 ? bytes : null;
++            }, false).ConfigureAwait(false);
++        }
++        catch (Exception ex)
++        {
++            Logger.Warn($"Image through the Japan relay failed, using its normal URL: {url}: {ex.Message}");
++            return null;
++        }
++    }
++
++    private byte[] Wait(string url)
++    {
++        var task = Get(url);
++        return task.Wait(TimeSpan.FromSeconds(90)) ? task.Result : null;
++    }
++
++    private static string FileName(string url)
++    {
++        var name = Path.GetFileName(new Uri(url).AbsolutePath);
++        return string.IsNullOrEmpty(name) ? "image.jpg" : name;
++    }
++
++    public MetadataFile File(string url)
++    {
++        var bytes = Wait(url);
++        return bytes != null ? new MetadataFile(FileName(url), bytes) : new MetadataFile(url);
++    }
++
++    /// <summary>A local copy for Playnite's image picker, or the URL when the relay could not get it.</summary>
++    public string LocalPathOrUrl(string url)
++    {
++        var bytes = Wait(url);
++        if (bytes == null) return url;
++        try
++        {
++            Directory.CreateDirectory(_cacheDirectory);
++            var path = Path.Combine(_cacheDirectory, Guid.NewGuid().ToString("N") + "-" + FileName(url));
++            System.IO.File.WriteAllBytes(path, bytes);
++            return path;
++        }
++        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
++        {
++            return url;
++        }
++    }
++
++    public static MetadataFile FromPicked(string pathOrUrl)
++    {
++        if (!System.IO.File.Exists(pathOrUrl)) return new MetadataFile(pathOrUrl);
++        var name = Path.GetFileName(pathOrUrl);
++        var dash = name.IndexOf('-');
++        return new MetadataFile(dash > 0 ? name.Substring(dash + 1) : name, System.IO.File.ReadAllBytes(pathOrUrl));
++    }
++
++    /// <summary>Removes picker copies older than a day.</summary>
++    public static void CleanUp(string cacheDirectory)
++    {
++        try
++        {
++            if (!Directory.Exists(cacheDirectory)) return;
++            foreach (var file in Directory.GetFiles(cacheDirectory))
++                if (DateTime.UtcNow - System.IO.File.GetLastWriteTimeUtc(file) > TimeSpan.FromDays(1))
++                    System.IO.File.Delete(file);
++        }
++        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
++        {
++            // Next time.
++        }
++    }
++}
+diff --git a/source/extension.yaml b/source/extension.yaml
+index 16b8252..bd3eee2 100644
+--- a/source/extension.yaml
++++ b/source/extension.yaml
+@@ -1,7 +1,7 @@
+ ﻿Id: DLsiteMetadata_db03c8d9-645a-4359-aafb-01cda945f301
+ Name: DLsite Metadata Provider
+ Author: Mysterken
+-Version: 1.17
++Version: 1.17.1
+ Module: DLsiteMetadata.dll
+ Type: MetadataProvider
+ Icon: Resources\DLsiteLogo.png
+diff --git a/tests/DLsiteMetadata.Tests/DLsiteMetadata.Tests.csproj b/tests/DLsiteMetadata.Tests/DLsiteMetadata.Tests.csproj
+index 3c68028..64d052e 100644
+--- a/tests/DLsiteMetadata.Tests/DLsiteMetadata.Tests.csproj
++++ b/tests/DLsiteMetadata.Tests/DLsiteMetadata.Tests.csproj
+@@ -47,6 +47,7 @@
+     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.1.0"/>
+     <PackageReference Include="xunit" Version="2.4.1"/>
+     <PackageReference Include="xunit.runner.visualstudio" Version="2.4.3"/>
++    <PackageReference Include="System.ValueTuple" Version="4.6.0"/>
+   </ItemGroup>
+   <ItemGroup>
+     <ProjectReference Include="..\..\source\DLsiteMetadata.csproj">
+@@ -57,6 +58,7 @@
+   <ItemGroup>
+     <Compile Include="DLsiteProductApiTests.cs"/>
+     <Compile Include="DLsiteProductMapperTests.cs"/>
++    <Compile Include="JapanRelayTests.cs"/>
+     <Compile Include="LiveApiTests.cs"/>
+     <Compile Include="NuxtPayloadReaderTests.cs"/>
+     <Compile Include="SupportedLanguageNamesTests.cs"/>
+diff --git a/tests/DLsiteMetadata.Tests/DLsiteProductApiTests.cs b/tests/DLsiteMetadata.Tests/DLsiteProductApiTests.cs
+index 9a1f187..4f42af5 100644
+--- a/tests/DLsiteMetadata.Tests/DLsiteProductApiTests.cs
++++ b/tests/DLsiteMetadata.Tests/DLsiteProductApiTests.cs
+@@ -74,7 +74,8 @@ public class DLsiteProductApiTests
+     {
+         var handler = new StubHttpHandler().Respond(HttpStatusCode.OK, Json("hidden_by_country"));
+ 
+-        var ex = await Assert.ThrowsAsync<ProductUnavailableException>(() =>
++        // Region-locked is its own kind of unavailable: the scrapper retries those through the Japan relay.
++        var ex = await Assert.ThrowsAsync<RegionLockedException>(() =>
+             Api(handler).FetchProductAsync("RJ01099639", "maniax", SupportedLanguages.en_US));
+ 
+         Assert.Contains("country/region", ex.Message);
+diff --git a/tests/DLsiteMetadata.Tests/JapanRelayTests.cs b/tests/DLsiteMetadata.Tests/JapanRelayTests.cs
+new file mode 100644
+index 0000000..ed53972
+--- /dev/null
++++ b/tests/DLsiteMetadata.Tests/JapanRelayTests.cs
+@@ -0,0 +1,183 @@
++using System;
++using System.IO;
++using System.Linq;
++using System.Text;
++using DLsiteMetadata.Relay;
++using Xunit;
++
++namespace DLsiteMetadata.Tests;
++
++/// <summary>
++///     Offline checks of the Japan relay's building blocks. The relay as a whole (OpenVPN handshake against a
++///     SoftEther stand-in, userspace TCP under loss and reordering, relay racing) was tested on Linux with a mock relay
++///     and the kernel's TCP behind a TUN device; these keep the wire formats and the list handling from regressing.
++/// </summary>
++public class JapanRelayTests
++{
++    private static byte[] Pattern(int length, int step)
++    {
++        return Enumerable.Range(0, length).Select(i => (byte)((i * step + 1) & 0xff)).ToArray();
++    }
++
++    private static string Hex(byte[] bytes)
++    {
++        return BitConverter.ToString(bytes).Replace("-", string.Empty).ToLowerInvariant();
++    }
++
++    [Fact]
++    public void Key_derivation_matches_the_reference_implementation()
++    {
++        // Vectors from the DLsite Backlogger's JavaScript client (written from SoftEther's Proto_OpenVPN.c).
++        var keys = OpenVpnProtocol.DeriveKeys(Pattern(48, 3), Pattern(32, 5), Pattern(32, 7), Pattern(32, 11),
++            Pattern(32, 13), Pattern(8, 17), Pattern(8, 19));
++
++        Assert.Equal(
++            "38cbda6b4b9eff78847c6f91b76a2415aa2be922ea6991c078ad5c1073743cfdd17d973e1333067cd3f7cb638e9ec803" +
++            "f6509f07cb1ac7dd23ec655c5ffbdb5085f63874435eae252163a21aa10f6000a50889b9949a7db3e48952f1f5820754" +
++            "79bbd3e821bdc0a9150637ef3553fedc4f1714bf4d7c65fd5fba651b75b428160391cdbacd9df54a3b28c031e6166d6f" +
++            "55e393bd5eb0af8dc93a7a9f90fb803f35a40f030c0b2a68400e360f5a7feba13ddc272ea21af3a72f02f42cfe00c70b" +
++            "2ce062e589179c28015bdcf5293773f22da0bd789ddd0cd2d0677c9ff9055ca2e471a2bb5ec1c98d18b74f5f80757d8e" +
++            "a604e839060baadcc63c2206d52177c2", Hex(keys));
++        Assert.Equal("6b81bf2beb9ac0e89ae539c2050ead4882c0742b36f7a04d1d0599ecebdb3f20cb96d9b1b75212a4",
++            Hex(OpenVpnProtocol.Prf(Pattern(48, 3), "test label", Pattern(20, 9), 40)));
++    }
++
++    [Fact]
++    public void Data_channel_round_trips_and_rejects_tampering()
++    {
++        var keys = Pattern(256, 31);
++        using var client = new OpenVpnDataChannel(keys, "AES-128-CBC", "SHA1", true);
++        using var server = new OpenVpnDataChannel(keys, "AES-128-CBC", "SHA1", false);
++        var payload = Pattern(1300, 7);
++
++        var packet = client.Encrypt(payload, 0, payload.Length);
++        Assert.Equal(OpenVpnProtocol.OpDataV1 << 3, packet[0]);
++        Assert.Equal(payload, server.Decrypt(packet, 1, packet.Length));
++
++        packet[packet.Length - 1] ^= 1;
++        Assert.Null(server.Decrypt(packet, 1, packet.Length));
++        // The client must not accept its own packets (different direction keys).
++        var again = client.Encrypt(payload, 0, payload.Length);
++        Assert.Null(client.Decrypt(again, 1, again.Length));
++    }
++
++    [Fact]
++    public void Control_packets_and_key_method_2_round_trip()
++    {
++        var sid = Pattern(8, 3);
++        var remote = Pattern(8, 5);
++        var packet = OpenVpnProtocol.BuildControl(OpenVpnProtocol.OpControlV1, sid, [7, 300], remote, 42,
++            Pattern(10, 1), 0, 10);
++        var parsed = OpenVpnProtocol.ParseControl(packet, packet.Length);
++        Assert.Equal(OpenVpnProtocol.OpControlV1, parsed.Opcode);
++        Assert.Equal(sid, parsed.SessionId);
++        Assert.Equal(new uint[] { 7, 300 }, parsed.Acks);
++        Assert.Equal(remote, parsed.RemoteSessionId);
++        Assert.Equal(42u, parsed.PacketId);
++        Assert.Equal(Pattern(10, 1), parsed.Payload);
++
++        var km = OpenVpnProtocol.BuildKeyMethod2(Pattern(48, 1), Pattern(32, 2), Pattern(32, 3),
++            "V4,dev-type tun,cipher AES-128-CBC", "vpn", "vpn", "IV_VER=2.4.12\n");
++        // Cut inside the options string: not complete yet.
++        Assert.Null(OpenVpnProtocol.ParseKeyMethod2(km, 5 + 48 + 64 + 10, true));
++        var back = OpenVpnProtocol.ParseKeyMethod2(km, km.Length, true);
++        Assert.Equal(Pattern(48, 1), back.PreMaster);
++        Assert.Equal(Pattern(32, 3), back.Random2);
++        Assert.Equal("V4,dev-type tun,cipher AES-128-CBC", back.Options);
++        Assert.Equal("vpn", back.Password);
++        Assert.Equal(km.Length, back.Length);
++    }
++
++    [Fact]
++    public void Config_parser_reads_vpn_gate_configs_and_refuses_tls_auth()
++    {
++        var cfg = OpenVpnConfig.Parse(
++            "client\r\ndev tun\r\nproto udp\r\nremote 203.0.113.5 1195\r\ncipher aes-128-cbc\r\nauth SHA1\r\n" +
++            "<ca>\r\n-----BEGIN CERTIFICATE-----\r\nproto tcp\r\n-----END CERTIFICATE-----\r\n</ca>\r\n");
++        Assert.Equal(("203.0.113.5", 1195, "udp"), cfg.Remotes.Single());
++        Assert.Equal("AES-128-CBC", cfg.Cipher);
++        Assert.Null(cfg.Unsupported);
++
++        Assert.NotNull(OpenVpnConfig.Parse("remote 1.2.3.4 443\nproto tcp\n<tls-auth>\nx\n</tls-auth>").Unsupported);
++        Assert.Equal("tcp", OpenVpnConfig.Parse("proto tcp-client\nremote 1.2.3.4\n").Remotes[0].Proto);
++        Assert.Equal(1194, OpenVpnConfig.Parse("remote 1.2.3.4\n").Remotes[0].Port);
++    }
++
++    private static string Csv(params (string Ip, string Country, long Speed, string Config)[] rows)
++    {
++        var sb = new StringBuilder("﻿*vpn_servers\r\n#HostName,IP,Score,Ping,Speed,CountryLong,CountryShort," +
++                                   "NumVpnSessions,Uptime,TotalUsers,TotalTraffic,LogType,Operator,Message," +
++                                   "OpenVPN_ConfigData_Base64\r\n");
++        foreach (var r in rows)
++            sb.Append($"h,{r.Ip},1,9,{r.Speed},X,{r.Country},1,1,1,1,2weeks,\"Op, \"\"quoted\"\"\",msg," +
++                      Convert.ToBase64String(Encoding.UTF8.GetBytes(r.Config)) + "\r\n");
++        return sb.Append("*\r\n").ToString();
++    }
++
++    [Fact]
++    public void Relay_list_keeps_safe_japanese_relays_fastest_first()
++    {
++        const string ok = "client\ndev tun\nproto udp\nremote 198.51.100.1 1194\n";
++        var relays = VpnGateList.Parse(Csv(
++            ("198.51.100.1", "JP", 10_000_000, ok),
++            ("198.51.100.2", "KR", 90_000_000, ok),
++            ("198.51.100.3", "JP", 50_000_000, ok + "up /bin/evil\n"),
++            ("198.51.100.4", "JP", 40_000_000, ok.Replace("proto udp", "proto tcp")),
++            ("198.51.100.5", "JP", 30_000_000, "client\ndev tun\n")));
++
++        Assert.Equal(new[] { "198.51.100.4", "198.51.100.1" }, relays.Select(r => r.Ip));
++        Assert.Equal("TCP", relays[0].Protocol);
++        Assert.Equal(40, relays[0].SpeedMbps, 3);
++
++        var ordered = VpnGateList.Order(relays, "198.51.100.1", 8);
++        Assert.Equal("198.51.100.1", ordered[0].Ip);
++    }
++
++    [Fact]
++    public void Relay_list_cache_and_last_good_relay()
++    {
++        var dir = Path.Combine(Path.GetTempPath(), "dlsite-relay-test-" + Guid.NewGuid().ToString("N"));
++        try
++        {
++            var list = new VpnGateList(dir, null, _ => throw new InvalidOperationException("no network in tests"));
++            var (text, update) = list.ListNow();
++            Assert.Null(text);
++            Assert.NotNull(update);
++
++            Directory.CreateDirectory(dir);
++            File.WriteAllText(Path.Combine(dir, "servers.csv"), "fresh");
++            (text, update) = list.ListNow();
++            Assert.Equal("fresh", text);
++            Assert.Null(update);
++
++            Assert.Null(list.ReadLastGood());
++            var relay = new VpnGateRelay
++            {
++                Ip = "198.51.100.7", Host = "h", Protocol = "UDP", SpeedMbps = 12.5,
++                Config = "client\ndev tun\nremote 198.51.100.7 1194\n"
++            };
++            list.WriteLastGood(relay);
++            var back = list.ReadLastGood();
++            Assert.Equal("198.51.100.7", back.Ip);
++            Assert.Equal(relay.Config, back.Config);
++            Assert.Equal(12.5, back.SpeedMbps, 3);
++
++            relay.Config += "script-security 2\n";
++            list.WriteLastGood(relay);
++            Assert.Null(list.ReadLastGood());
++        }
++        finally
++        {
++            try { Directory.Delete(dir, true); } catch { /* ignore */ }
++        }
++    }
++
++    [Fact]
++    public void Local_proxy_only_lets_dlsite_hosts_through()
++    {
++        Assert.True(LocalConnectProxy.IsDlsiteHost("www.dlsite.com"));
++        Assert.True(LocalConnectProxy.IsDlsiteHost("img.dlsite.jp"));
++        Assert.False(LocalConnectProxy.IsDlsiteHost("dlsite.com.evil.example"));
++        Assert.False(LocalConnectProxy.IsDlsiteHost("example.com"));
++    }
++}

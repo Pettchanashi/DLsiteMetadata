@@ -25,6 +25,10 @@ public class DLsiteMetadataSettings : ObservableObject
     private string _searchCategory = "All categories";
     private string _supportedLanguagesMappingTarget = "None";
 
+    private bool _useJapanRelay = true;
+    private bool _searchThroughJapanRelay = true;
+    private int _relayTimeoutSeconds = 30;
+
     [DontSerialize]
     public List<string> AvailableSearchCategory { get; } =
     [
@@ -56,6 +60,14 @@ public class DLsiteMetadataSettings : ObservableObject
         30,
         50,
         100
+    ];
+
+    [DontSerialize]
+    public List<int> RelayTimeoutSteps { get; } =
+    [
+        15,
+        30,
+        60
     ];
 
     [DontSerialize]
@@ -155,6 +167,27 @@ public class DLsiteMetadataSettings : ObservableObject
         set => SetValue(ref _maxSearchResults, value);
     }
 
+    /// <summary>Works DLsite hides in the user's country are fetched through a Japanese VPN Gate relay.</summary>
+    public bool UseJapanRelay
+    {
+        get => _useJapanRelay;
+        set => SetValue(ref _useJapanRelay, value);
+    }
+
+    /// <summary>When a DLsite search finds nothing, it is asked again through the Japan relay.</summary>
+    public bool SearchThroughJapanRelay
+    {
+        get => _searchThroughJapanRelay;
+        set => SetValue(ref _searchThroughJapanRelay, value);
+    }
+
+    /// <summary>How long one relay may take to connect (three are tried at once).</summary>
+    public int RelayTimeoutSeconds
+    {
+        get => _relayTimeoutSeconds;
+        set => SetValue(ref _relayTimeoutSeconds, value);
+    }
+
     public SupportedLanguages GetSupportedLanguage()
     {
         return _pageLanguage switch
@@ -243,6 +276,7 @@ public class DLsiteMetadataSettingsViewModel : ObservableObject, ISettings
         // Code executed when user decides to confirm changes made since BeginEdit was called.
         // This method should save settings made to Option1 and Option2.
         _plugin.SavePluginSettings(Settings);
+        _plugin.ApplyRelaySettings();
     }
 
     public bool VerifySettings(out List<string> errors)
@@ -266,6 +300,9 @@ public class DLsiteMetadataSettingsViewModel : ObservableObject, ISettings
 
         if (!Settings.MaxSearchResultsSteps.Contains(Settings.MaxSearchResults))
             errors.Add("Selected search results is not in the list of steps.");
+
+        if (!Settings.RelayTimeoutSteps.Contains(Settings.RelayTimeoutSeconds))
+            errors.Add("Selected relay timeout is not in the list of steps.");
 
         return true;
     }

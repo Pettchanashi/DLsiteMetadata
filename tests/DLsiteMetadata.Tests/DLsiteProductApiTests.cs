@@ -74,7 +74,8 @@ public class DLsiteProductApiTests
     {
         var handler = new StubHttpHandler().Respond(HttpStatusCode.OK, Json("hidden_by_country"));
 
-        var ex = await Assert.ThrowsAsync<ProductUnavailableException>(() =>
+        // Region-locked is its own kind of unavailable: the scrapper retries those through the Japan relay.
+        var ex = await Assert.ThrowsAsync<RegionLockedException>(() =>
             Api(handler).FetchProductAsync("RJ01099639", "maniax", SupportedLanguages.en_US));
 
         Assert.Contains("country/region", ex.Message);

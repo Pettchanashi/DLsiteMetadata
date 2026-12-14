@@ -1,0 +1,46 @@
+name: Build .pext
+
+# Builds the plugin on Windows and uploads the installable .pext as a workflow artifact
+# (Actions tab → the run → Artifacts, or `gh run download`).
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  pext:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - uses: NuGet/setup-nuget@v2
+
+      - name: Restore
+        run: nuget restore source/DLsiteMetadata.sln
+
+      - name: Build
+        run: msbuild source/DLsiteMetadata.sln /restore /p:Configuration=Release /v:minimal
+
+      - name: Unit tests
+        env:
+          DLSITE_LIVE_TESTS: "0"
+        run: dotnet vstest tests/DLsiteMetadata.Tests/bin/Release/DLsiteMetadata.Tests.dll
+
+      - name: Pack
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path source/extension.yaml -Pattern '^Version:\s*(.+)$').Matches[0].Groups[1].Value.Trim()
+          $name = "DLsiteMetadata_" + $version.Replace('.', '_')
+          $stage = "pext"
+          New-Item -ItemType Directory $stage | Out-Null
+          # Playnite provides its own SDK; symbols and XML docs are not needed at runtime.
+          Copy-Item source/bin/Release/* $stage -Recurse -Exclude 'Playnite.SDK.dll', '*.pdb', '*.xml'
+          Compress-Archive -Path "$stage/*" -DestinationPath "$name.zip"
+          Move-Item "$name.zip" "$name.pext"
+          "PEXT=$name.pext" >> $env:GITHUB_ENV
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DLsiteMetadata-pext
+          path: ${{ env.PEXT }}

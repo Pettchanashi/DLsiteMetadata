@@ -96,8 +96,18 @@
     <Compile Include="Enums\SupportedLanguages.cs" />
     <Compile Include="Exceptions\DLsiteApiException.cs" />
     <Compile Include="Exceptions\ProductUnavailableException.cs" />
+    <Compile Include="Exceptions\RegionLockedException.cs" />
     <Compile Include="NuxtPayloadReader.cs"/>
     <Compile Include="Properties\AssemblyInfo.cs"/>
+    <Compile Include="Relay\Apm.cs"/>
+    <Compile Include="Relay\JapanRelay.cs"/>
+    <Compile Include="Relay\LocalConnectProxy.cs"/>
+    <Compile Include="Relay\OpenVpnClient.cs"/>
+    <Compile Include="Relay\OpenVpnProtocol.cs"/>
+    <Compile Include="Relay\RelayTunnel.cs"/>
+    <Compile Include="Relay\UserTcpStack.cs"/>
+    <Compile Include="Relay\VpnGateList.cs"/>
+    <Compile Include="RelayImages.cs"/>
     <Compile Include="SupportedLanguageNames.cs"/>
   </ItemGroup>
   <ItemGroup>
